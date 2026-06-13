@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { Plus, Trash2, Play, Sun, Moon, Clock, Download } from "lucide-react";
+import { Plus, Trash2, Play, Sun, Moon, Clock, Download, Sliders, X } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
 } from "recharts";
@@ -186,6 +186,7 @@ export default function App() {
   const [optBusy, setOptBusy] = useState(false);
   const [optStatus, setOptStatus] = useState("");
   const [tab, setTab] = useState("trades"); // trades | combined | optimizer
+  const [optOpen, setOptOpen] = useState(false);
   const [light, setLight] = useState(() => localStorage.getItem("ia-theme") === "light");
 
   useEffect(() => {
@@ -259,7 +260,7 @@ export default function App() {
         await sleep(1000);
         const j = await (await fetch("/jobs/" + job_id)).json();
         setOptStatus(j.status);
-        if (j.status === "done") { setCombos(j.result.combos); setTab("optimizer"); break; }
+        if (j.status === "done") { setCombos(j.result.combos); setTab("optimizer"); setOptOpen(false); break; }
         if (j.status === "failed") throw new Error(j.error || "job failed");
       }
     } catch (e) { setErr(String(e.message || e)); }
@@ -357,25 +358,6 @@ export default function App() {
           </div>
 
           <div className="card">
-            <div className="section-heading">Optimize — Parameter Sweep</div>
-            <div className="row">
-              <div className="fld"><span className="field-label">Entry DTE list</span><input value={s.optEntryDte} onChange={(e) => u({ optEntryDte: e.target.value })} placeholder="1,2" style={{ width: 90 }} /></div>
-              <div className="fld"><span className="field-label">Exit DTE list</span><input value={s.optExitDte} onChange={(e) => u({ optExitDte: e.target.value })} placeholder="0" style={{ width: 90 }} /></div>
-              <div className="fld"><span className="field-label">SL % list</span><input value={s.optSlPct} onChange={(e) => u({ optSlPct: e.target.value })} placeholder="25,50" style={{ width: 90 }} /></div>
-              <div className="fld"><span className="field-label">Target % list</span><input value={s.optTargetPct} onChange={(e) => u({ optTargetPct: e.target.value })} placeholder="40" style={{ width: 90 }} /></div>
-              <div className="fld"><span className="field-label">Objective</span>
-                <select value={s.optObjective} onChange={(e) => u({ optObjective: e.target.value })}>
-                  <option value="TotalPnlPct">Total P&L %</option><option value="Cagr">CAGR</option><option value="CarMdd">CAR / MDD</option>
-                </select>
-              </div>
-            </div>
-            <div style={{ marginTop: 10, display: "flex", gap: 12, alignItems: "center" }}>
-              <button className="add" onClick={runOptimize} disabled={optBusy}>{optBusy ? "Optimizing…" : "Run Optimization"}</button>
-              <span className="sub" style={{ fontSize: 11, color: "var(--muted)" }}>{optStatus}</span>
-            </div>
-          </div>
-
-          <div className="card">
             <div className="section-heading">NIFTY + Midcap Overlay</div>
             <div className="lc-advrow">
               <Toggle on={s.mcOn} set={(v) => u({ mcOn: v })} label="Enable overlay" />
@@ -400,8 +382,36 @@ export default function App() {
 
       <div className="runbar">
         <button className="run-btn" onClick={run} disabled={busy || !s.legs.length}><Play size={15} /> {busy ? "Running…" : "Run Backtest"}</button>
+        <button className="opt-open" onClick={() => setOptOpen(true)}><Sliders size={15} /> Optimize</button>
         {err && <span className="err">{err}</span>}
       </div>
+
+      {optOpen && (
+        <div className="modal-bg" onClick={() => setOptOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3><Sliders size={16} /> Optimizer</h3>
+              <button className="rm" onClick={() => setOptOpen(false)}><X size={16} /></button>
+            </div>
+            <p className="sub" style={{ margin: "0 0 14px" }}>Sweep parameters over the current strategy. Comma-separated lists; empty = keep the base value. {(() => { const n = Math.max(1, parseNums(s.optEntryDte).length || 1) * Math.max(1, parseNums(s.optExitDte).length || 1) * Math.max(1, parseNums(s.optSlPct).length || 1) * Math.max(1, parseNums(s.optTargetPct).length || 1); return `${n} combos`; })()}</p>
+            <div className="opt-grid">
+              <div className="fld"><span className="field-label">Entry DTE list</span><input value={s.optEntryDte} onChange={(e) => u({ optEntryDte: e.target.value })} placeholder="1,2,3" /></div>
+              <div className="fld"><span className="field-label">Exit DTE list</span><input value={s.optExitDte} onChange={(e) => u({ optExitDte: e.target.value })} placeholder="0,1" /></div>
+              <div className="fld"><span className="field-label">Stop-loss % list</span><input value={s.optSlPct} onChange={(e) => u({ optSlPct: e.target.value })} placeholder="25,50,75" /></div>
+              <div className="fld"><span className="field-label">Target % list</span><input value={s.optTargetPct} onChange={(e) => u({ optTargetPct: e.target.value })} placeholder="40,60" /></div>
+              <div className="fld"><span className="field-label">Objective (rank by)</span>
+                <select value={s.optObjective} onChange={(e) => u({ optObjective: e.target.value })}>
+                  <option value="TotalPnlPct">Total P&L %</option><option value="Cagr">CAGR</option><option value="CarMdd">CAR / MDD</option>
+                </select>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <span className="sub">{optStatus}</span>
+              <button className="run-btn" onClick={runOptimize} disabled={optBusy}><Play size={15} /> {optBusy ? "Optimizing…" : "Run Optimization"}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {(sm || combos) && (
         <div className="results">
