@@ -435,6 +435,37 @@ fn cycle_expiries(store: &DataStore, leg: &Leg) -> Vec<NaiveDate> {
     }
 }
 
+/// Next expiry of the leg's type strictly after `after` (for rollover).
+fn next_expiry_of_type(
+    cal: &idata::ExpiryCalendar,
+    after: NaiveDate,
+    et: ExpiryType,
+) -> Option<NaiveDate> {
+    match et {
+        ExpiryType::Weekly | ExpiryType::NextWeekly => cal.all().iter().copied().find(|e| *e > after),
+        ExpiryType::Monthly | ExpiryType::NextMonthly => cal
+            .all()
+            .iter()
+            .copied()
+            .find(|e| *e > after && cal.kind(*e) == Some(ExpiryKind::Monthly)),
+    }
+}
+
+/// Apply rollover: if the traded expiry is within `rollover_min_days` of the
+/// entry day, roll to the next expiry of the same type.
+fn rolled_expiry(store: &DataStore, strat: &Strategy, leg: &Leg, mut expiry: NaiveDate) -> NaiveDate {
+    if let Some(min) = strat.rollover_min_days {
+        if let Some(ed) = store.trading().trading_day_before(expiry, leg.entry.days_before_expiry) {
+            if (expiry - ed).num_days() <= min as i64 {
+                if let Some(next) = next_expiry_of_type(store.expiries(), expiry, leg.expiry) {
+                    expiry = next;
+                }
+            }
+        }
+    }
+    expiry
+}
+
 /// The expiry a leg actually trades, given the cycle anchor `cycle`.
 fn leg_traded_expiry(
     cal: &idata::ExpiryCalendar,
@@ -808,7 +839,7 @@ fn price_leg(
     cycle: NaiveDate,
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
-    let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
+    let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
     let exit_bar = leg.exit.bar()?;
     let mut entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
@@ -1327,7 +1358,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None }
     }
 
     #[test]

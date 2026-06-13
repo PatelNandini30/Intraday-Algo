@@ -231,4 +231,8 @@ pub struct Strategy {
     /// Optional spot adjustment (exit whole trade on underlying move).
     #[serde(default)]
     pub spot_adjust: Option<SpotAdjust>,
+    /// Rollover: if a leg's traded expiry is within this many days of entry,
+    /// roll to the next expiry of the same type. `None` = no rollover.
+    #[serde(default)]
+    pub rollover_min_days: Option<u32>,
 }

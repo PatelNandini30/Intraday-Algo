@@ -264,6 +264,7 @@ mod tests {
             overall: None,
             filter: None,
             spot_adjust: None,
+            rollover_min_days: None,
         }
     }
 

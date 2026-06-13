@@ -72,7 +72,9 @@ function buildStrategy(s) {
   } : null;
   const fixed = s.fixedDates || [];
   const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
-  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, legs };
+  const spot_adjust = s.saOn ? { dir: s.saDir, basis: s.saBasis, value: Number(s.saVal) } : null;
+  const rollover_min_days = s.rollOn ? Number(s.rollMinDays) : null;
+  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, legs };
 }
 
 const Seg = ({ value, onChange, options, cls2 = "" }) => (
@@ -168,6 +170,8 @@ const DEFAULT = {
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
+  saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1,
+  rollOn: false, rollMinDays: 2,
   fixedDates: [],
   legs: [newLeg("Ce", "Sell")],
 };
@@ -330,6 +334,26 @@ export default function App() {
                 </select>
               </div>
             )}
+          </div>
+
+          <div className="card">
+            <div className="section-heading">Adjustments & Rollover</div>
+            <div className="lc-advrow">
+              <Toggle on={s.saOn} set={(v) => u({ saOn: v })} label="Spot Adjustment" />
+              {s.saOn && (<span className="sub-inline">
+                <Seg value={s.saDir} onChange={(v) => u({ saDir: v })} options={[["Rise", "Rise"], ["Fall", "Fall"], ["Both", "Both"]]} />
+                <input type="number" step="0.1" value={s.saVal} onChange={(e) => u({ saVal: e.target.value })} />
+                <Basis v={s.saBasis} on={(x) => u({ saBasis: x })} />
+              </span>)}
+            </div>
+            <div className="lc-advrow" style={{ marginTop: 8 }}>
+              <Toggle on={s.rollOn} set={(v) => u({ rollOn: v })} label="Rollover" />
+              {s.rollOn && (<span className="sub-inline">
+                <span className="sub">roll if ≤</span>
+                <input type="number" value={s.rollMinDays} onChange={(e) => u({ rollMinDays: e.target.value })} />
+                <span className="sub">days to expiry</span>
+              </span>)}
+            </div>
           </div>
 
           <div className="card">
