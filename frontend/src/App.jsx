@@ -71,7 +71,11 @@ function buildStrategy(s) {
     target: s.ovTgtOn ? { basis: s.ovBasis, value: Number(s.ovTgtVal) } : null,
   } : null;
   const days = s.weekdays.filter((d) => d.on).map((d) => d.n);
-  const filter = days.length && days.length < 5 ? { weekdays: days, allow_dates: [], block_dates: [] } : null;
+  const restrictDays = days.length < 5 ? days : [];
+  const fixed = s.fixedDates || [];
+  const filter = (restrictDays.length || fixed.length)
+    ? { weekdays: restrictDays, allow_dates: fixed, block_dates: [] }
+    : null;
   return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, legs };
 }
 
@@ -168,6 +172,7 @@ const DEFAULT = {
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
+  fixedDates: [],
   legs: [newLeg("Ce", "Sell"), newLeg("Pe", "Sell")],
 };
 
@@ -193,6 +198,23 @@ export default function App() {
   const addLeg = () => setS((x) => ({ ...x, legs: [...x.legs, newLeg()] }));
   const rmLeg = (i) => setS((x) => ({ ...x, legs: x.legs.filter((_, j) => j !== i) }));
   const toggleDay = (n) => setS((x) => ({ ...x, weekdays: x.weekdays.map((d) => (d.n === n ? { ...d, on: !d.on } : d)) }));
+  function onFixedCsv(e) {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => {
+      const set = new Set();
+      String(r.result).split(/[\r\n,;\t ]+/).forEach((tok) => {
+        const t = tok.trim();
+        let m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) { set.add(t); return; }
+        m = t.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+        if (m) { set.add(`${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`); }
+      });
+      setS((x) => ({ ...x, fixedDates: [...set].sort() }));
+    };
+    r.readAsText(f);
+  }
 
   async function run() {
     setBusy(true); setErr(null); setRes(null); setOverlay(null);
@@ -289,6 +311,14 @@ export default function App() {
               <div className="fld"><span className="field-label">Trade on</span>
                 <div className="seg">{s.weekdays.map((d) => <button key={d.n} className={d.on ? "on" : ""} onClick={() => toggleDay(d.n)}>{d.label}</button>)}</div>
               </div>
+              <div className="fld"><span className="field-label">Fixed entry — CSV of dates</span>
+                <input type="file" accept=".csv,.txt" onChange={onFixedCsv} style={{ padding: "6px" }} />
+              </div>
+              {s.fixedDates.length > 0 && (
+                <div className="fld"><span className="field-label">Loaded</span>
+                  <span className="sub">{s.fixedDates.length} dates · <a style={{ cursor: "pointer", color: "var(--violet)" }} onClick={() => u({ fixedDates: [] })}>clear</a></span>
+                </div>
+              )}
             </div>
           </div>
 
