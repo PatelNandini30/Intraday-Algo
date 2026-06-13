@@ -70,12 +70,8 @@ function buildStrategy(s) {
     sl: s.ovSlOn ? { basis: s.ovBasis, value: Number(s.ovSlVal) } : null,
     target: s.ovTgtOn ? { basis: s.ovBasis, value: Number(s.ovTgtVal) } : null,
   } : null;
-  const days = s.weekdays.filter((d) => d.on).map((d) => d.n);
-  const restrictDays = days.length < 5 ? days : [];
   const fixed = s.fixedDates || [];
-  const filter = (restrictDays.length || fixed.length)
-    ? { weekdays: restrictDays, allow_dates: fixed, block_dates: [] }
-    : null;
+  const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
   return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, legs };
 }
 
@@ -308,9 +304,6 @@ export default function App() {
               <div className="fld"><span className="field-label"><Clock size={11} /> Square-off Time (exit day)</span><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></div>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
-              <div className="fld"><span className="field-label">Trade on</span>
-                <div className="seg">{s.weekdays.map((d) => <button key={d.n} className={d.on ? "on" : ""} onClick={() => toggleDay(d.n)}>{d.label}</button>)}</div>
-              </div>
               <div className="fld"><span className="field-label">Fixed entry — CSV of dates</span>
                 <input type="file" accept=".csv,.txt" onChange={onFixedCsv} style={{ padding: "6px" }} />
               </div>
