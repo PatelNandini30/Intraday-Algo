@@ -7,6 +7,8 @@ import {
 const toMin = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
 const num = (v, d = 2) => (v == null || isNaN(v) ? "-" : Number(v).toFixed(d));
 const cls = (v) => (v >= 0 ? "pos" : "neg");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const parseNums = (str) => (str || "").split(",").map((x) => x.trim()).filter(Boolean).map(Number).filter((x) => !isNaN(x));
 
 const INDEXES = ["NIFTY", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY"];
 const EXPIRIES = [["Weekly", "Weekly"], ["NextWeekly", "Next Weekly"], ["Monthly", "Monthly"], ["NextMonthly", "Next Monthly"]];
@@ -164,6 +166,7 @@ const DEFAULT = {
   weekdays: [{ n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true }, { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true }, { n: 5, label: "Fri", on: true }],
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
+  optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
   legs: [newLeg("Ce", "Sell"), newLeg("Pe", "Sell")],
 };
 
@@ -173,6 +176,9 @@ export default function App() {
   const [overlay, setOverlay] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [combos, setCombos] = useState(null);
+  const [optBusy, setOptBusy] = useState(false);
+  const [optStatus, setOptStatus] = useState("");
   const [dark, setDark] = useState(() => localStorage.getItem("ia-theme") === "dark");
 
   useEffect(() => {
@@ -197,6 +203,30 @@ export default function App() {
       setRes(data); setOverlay(data.overlay || null);
     } catch (e) { setErr(String(e.message || e)); }
     setBusy(false);
+  }
+
+  async function runOptimize() {
+    setOptBusy(true); setErr(null); setCombos(null); setOptStatus("submitting…");
+    try {
+      const spec = {
+        base: buildStrategy(s), from: s.fromDate, to: s.toDate,
+        entry_dte: parseNums(s.optEntryDte), exit_dte: parseNums(s.optExitDte),
+        sl_pct: parseNums(s.optSlPct), target_pct: parseNums(s.optTargetPct),
+        objective: s.optObjective,
+      };
+      const r = await fetch("/optimize", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ spec }) });
+      if (!r.ok) throw new Error(await r.text());
+      const { job_id } = await r.json();
+      setOptStatus("queued: " + job_id);
+      for (let i = 0; i < 1200; i++) {
+        await sleep(1000);
+        const j = await (await fetch("/jobs/" + job_id)).json();
+        setOptStatus(j.status);
+        if (j.status === "done") { setCombos(j.result.combos); break; }
+        if (j.status === "failed") throw new Error(j.error || "job failed");
+      }
+    } catch (e) { setErr(String(e.message || e)); }
+    setOptBusy(false);
   }
 
   const sm = res?.summary;
@@ -259,6 +289,25 @@ export default function App() {
           </div>
 
           <div className="card">
+            <div className="section-heading">Optimize — Parameter Sweep</div>
+            <div className="row">
+              <div className="fld"><span className="field-label">Entry DTE list</span><input value={s.optEntryDte} onChange={(e) => u({ optEntryDte: e.target.value })} placeholder="1,2" style={{ width: 90 }} /></div>
+              <div className="fld"><span className="field-label">Exit DTE list</span><input value={s.optExitDte} onChange={(e) => u({ optExitDte: e.target.value })} placeholder="0" style={{ width: 90 }} /></div>
+              <div className="fld"><span className="field-label">SL % list</span><input value={s.optSlPct} onChange={(e) => u({ optSlPct: e.target.value })} placeholder="25,50" style={{ width: 90 }} /></div>
+              <div className="fld"><span className="field-label">Target % list</span><input value={s.optTargetPct} onChange={(e) => u({ optTargetPct: e.target.value })} placeholder="40" style={{ width: 90 }} /></div>
+              <div className="fld"><span className="field-label">Objective</span>
+                <select value={s.optObjective} onChange={(e) => u({ optObjective: e.target.value })}>
+                  <option value="TotalPnlPct">Total P&L %</option><option value="Cagr">CAGR</option><option value="CarMdd">CAR / MDD</option>
+                </select>
+              </div>
+            </div>
+            <div style={{ marginTop: 10, display: "flex", gap: 12, alignItems: "center" }}>
+              <button className="add" onClick={runOptimize} disabled={optBusy}>{optBusy ? "Optimizing…" : "Run Optimization"}</button>
+              <span className="sub" style={{ fontSize: 11, color: "var(--muted)" }}>{optStatus}</span>
+            </div>
+          </div>
+
+          <div className="card">
             <div className="section-heading">NIFTY + Midcap Overlay</div>
             <div className="lc-advrow">
               <Toggle on={s.mcOn} set={(v) => u({ mcOn: v })} label="Enable overlay" />
@@ -285,6 +334,30 @@ export default function App() {
         <button className="run-btn" onClick={run} disabled={busy || !s.legs.length}><Play size={15} /> {busy ? "Running…" : "Run Backtest"}</button>
         {err && <span className="err">{err}</span>}
       </div>
+
+      {combos && (
+        <div className="results">
+          <div className="chart-panel">
+            <h4>Optimizer — {combos.length} combos (ranked by {s.optObjective})</h4>
+            <div className="tbl-wrap">
+              <table>
+                <thead><tr><th>#</th><th>Combo</th><th>Trades</th><th>Total P&L %</th><th>Max DD %</th><th>CAGR %</th><th>CAR/MDD</th></tr></thead>
+                <tbody>
+                  {combos.map((c, i) => (
+                    <tr key={i}>
+                      <td>{i + 1}</td><td>{c.combo}</td><td>{c.trades}</td>
+                      <td className={cls(c.total_pnl_pct)}>{num(c.total_pnl_pct)}%</td>
+                      <td className="neg">{num(c.max_dd_pct)}%</td>
+                      <td className={cls(c.cagr)}>{num(c.cagr)}%</td>
+                      <td>{num(c.car_mdd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
       {sm && (
         <div className="results">
