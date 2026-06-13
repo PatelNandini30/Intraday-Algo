@@ -1,0 +1,26 @@
+# Independent intraday stack — own port + cgroup memory ceiling so it coexists
+# with the EOD app on a 16 GB box without OOM (OOM-safety Layer 4).
+#
+#   mem_limit       = cgroup MemoryMax  (hard ceiling; kernel reclaims first)
+#   mem_reservation = soft target (MemoryHigh-ish; reclaim before the hard cap)
+#   memswap_limit   = limit + SSD swap headroom (backstop, not the primary path)
+#
+# coexist profile (default): ~3 GB gate inside a 3.5 GB cgroup. Run intraday OR
+# raise the budget (INTRADAY_GATE_MB) when the EOD stack is stopped.
+services:
+  intraday-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: intraday-algo:latest
+    ports:
+      - "8200:8200"
+    volumes:
+      - /data/intraday:/data/intraday:ro
+    environment:
+      INTRADAY_GATE_MB: "3000"
+      INTRADAY_PORT: "8200"
+    mem_limit: 3500m
+    mem_reservation: 3000m
+    memswap_limit: 6000m
+    restart: unless-stopped
