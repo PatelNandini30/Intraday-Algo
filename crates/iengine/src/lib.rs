@@ -12,7 +12,9 @@ pub mod engine;
 pub mod strategy;
 
 pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
-pub use strategy::{ExpiryType, Leg, Strategy, StrikeMode, TimingSpec};
+pub use strategy::{
+    ExpiryType, Leg, StopBasis, StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,
+};
 
 /// Engine ABI marker.
 pub const ENGINE_ABI: u32 = 1;

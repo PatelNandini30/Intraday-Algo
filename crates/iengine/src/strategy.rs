@@ -45,6 +45,39 @@ impl TimingSpec {
     }
 }
 
+/// Basis for a stop/target/trail level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopBasis {
+    /// Percent of entry premium (e.g. `50` = 50%).
+    Pct,
+    /// Absolute premium points (rupees).
+    Points,
+}
+
+/// A stop-loss or target level.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StopLevel {
+    pub basis: StopBasis,
+    pub value: f64,
+}
+
+/// Trailing stop: arm once favorable by `trigger`, then trail by `trail`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrailSpec {
+    pub basis: StopBasis,
+    pub trigger: f64,
+    pub trail: f64,
+}
+
+/// Per-leg exit rules. All optional; when none are set the leg exits only at the
+/// scheduled time.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct StopSpec {
+    pub sl: Option<StopLevel>,
+    pub target: Option<StopLevel>,
+    pub trail: Option<TrailSpec>,
+}
+
 /// One option leg.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Leg {
@@ -55,6 +88,8 @@ pub struct Leg {
     pub strike: StrikeMode,
     pub entry: TimingSpec,
     pub exit: TimingSpec,
+    #[serde(default)]
+    pub stop: StopSpec,
 }
 
 /// A full strategy.
