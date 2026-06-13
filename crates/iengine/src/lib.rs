@@ -10,9 +10,11 @@
 
 pub mod analytics;
 pub mod engine;
+pub mod overlay;
 pub mod strategy;
 
 pub use analytics::{analyze, patches, Analysis, Patch, PatchTrade, Summary, TradeAnalytics};
+pub use overlay::{compute_overlay, CombinedTrade, MidcapConfig, MidcapLeg, MidcapMode, Overlay};
 pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
 pub use strategy::{
     EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, StopBasis,

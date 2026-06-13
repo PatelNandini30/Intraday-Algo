@@ -90,6 +90,21 @@ enum Cmd {
         /// Optional path to write an .xlsx workbook (Trade Sheet + Summary).
         #[arg(long)]
         xlsx: Option<String>,
+        /// Enable the NIFTY+Midcap combined overlay.
+        #[arg(long, default_value_t = false)]
+        midcap_overlay: bool,
+        /// Midcap index symbol in the store.
+        #[arg(long, default_value = "MIDCPNIFTY")]
+        midcap_symbol: String,
+        /// Midcap overlay mode: spot | hypothetical.
+        #[arg(long, default_value = "spot")]
+        midcap_mode: String,
+        /// Midcap overlay position: sell | buy.
+        #[arg(long, default_value = "sell")]
+        midcap_position: String,
+        /// Monthly rollover cost % (hypothetical mode).
+        #[arg(long, default_value_t = 0.0)]
+        midcap_cost: f64,
     },
     /// Run a parameter-sweep optimization from a spec JSON file.
     Optimize {
@@ -170,6 +185,11 @@ fn main() -> anyhow::Result<()> {
             from,
             to,
             xlsx,
+            midcap_overlay,
+            midcap_symbol,
+            midcap_mode,
+            midcap_position,
+            midcap_cost,
         } => {
             let from_d = idata::dates::parse_iso(&from)
                 .ok_or_else(|| anyhow::anyhow!("bad --from: {from}"))?;
@@ -200,6 +220,41 @@ fn main() -> anyhow::Result<()> {
             if let Some(path) = xlsx {
                 ireport::write_workbook(std::path::Path::new(&path), &strat.symbol, &res.rows, &a)?;
                 println!("wrote workbook: {path}");
+            }
+            if midcap_overlay {
+                use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
+                let mode = if midcap_mode.eq_ignore_ascii_case("hypothetical") {
+                    MidcapMode::Hypothetical
+                } else {
+                    MidcapMode::Spot
+                };
+                let pos = if midcap_position.eq_ignore_ascii_case("buy") {
+                    idata::PosSide::Buy
+                } else {
+                    idata::PosSide::Sell
+                };
+                let mstore = idata::DataStore::open(std::path::Path::new(&data_dir), &midcap_symbol)?;
+                let cfg = MidcapConfig {
+                    symbol: midcap_symbol.clone(),
+                    legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: midcap_cost }],
+                };
+                let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
+                println!();
+                println!(
+                    "=== NIFTY+{} overlay ({:?} {:?}) ===",
+                    midcap_symbol, mode, pos
+                );
+                println!(
+                    "combined total {:+.2}%  maxDD {:.2}%  liveDD {:.2}%",
+                    ov.summary.combined_total_pct, ov.summary.combined_max_dd_pct, ov.summary.combined_live_dd_max
+                );
+                println!("  {:>10} {:>8} {:>8} {:>9} {:>9} {:>9}", "entry", "nifty%", "mid%", "comb%", "combCum", "combLDD");
+                for c in ov.trades.iter().take(12) {
+                    println!(
+                        "  {:>10} {:>+7.2}% {:>+7.2}% {:>+8.2}% {:>9.2} {:>+8.2}%",
+                        c.entry_date, c.nifty_pnl_pct, c.midcap_leg_pnl_pct, c.combined_net_pct, c.combined_cumulative, c.combined_live_dd
+                    );
+                }
             }
             Ok(())
         }
