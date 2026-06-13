@@ -31,7 +31,7 @@ API_PID=$!
 
 # Start the UI (Vite dev server proxies /backtest,/optimize,/jobs to the API).
 ( cd "$ROOT/frontend" && [ -d node_modules ] || npm install ) >/dev/null 2>&1 || true
-( cd "$ROOT/frontend" && npm run dev -- --port "$UI_PORT" --strictPort ) &
+( cd "$ROOT/frontend" && npm run dev -- --host 0.0.0.0 --port "$UI_PORT" --strictPort ) &
 UI_PID=$!
 
 cleanup() { echo; echo "==> stopping…"; kill "$API_PID" "$UI_PID" 2>/dev/null || true; }

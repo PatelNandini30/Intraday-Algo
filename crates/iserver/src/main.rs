@@ -49,10 +49,23 @@ struct Job {
 }
 
 #[derive(Deserialize)]
+struct MidcapReq {
+    symbol: String,
+    /// "spot" | "hypothetical"
+    mode: String,
+    /// "Sell" | "Buy"
+    position: String,
+    #[serde(default)]
+    cost: f64,
+}
+
+#[derive(Deserialize)]
 struct BacktestReq {
     strategy: Strategy,
     from: chrono::NaiveDate,
     to: chrono::NaiveDate,
+    #[serde(default)]
+    midcap: Option<MidcapReq>,
 }
 
 fn rss_mb() -> f64 {
@@ -97,7 +110,42 @@ async fn run_backtest_ep(
         let store = DataStore::open(&data_dir, &req.strategy.symbol)?;
         let res = run_backtest(&store, &req.strategy, req.from, req.to)?;
         let a = analyze(&res.rows);
-        Ok(analysis_json(&a, res.skipped))
+        let mut json = analysis_json(&a, res.skipped);
+        // Optional NIFTY+Midcap overlay.
+        if let Some(mc) = &req.midcap {
+            use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
+            let mode = if mc.mode.eq_ignore_ascii_case("hypothetical") {
+                MidcapMode::Hypothetical
+            } else {
+                MidcapMode::Spot
+            };
+            let pos = if mc.position.eq_ignore_ascii_case("buy") {
+                idata::PosSide::Buy
+            } else {
+                idata::PosSide::Sell
+            };
+            if let Ok(mstore) = DataStore::open(&data_dir, &mc.symbol) {
+                let cfg = MidcapConfig {
+                    symbol: mc.symbol.clone(),
+                    legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: mc.cost }],
+                };
+                let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
+                json["overlay"] = serde_json::json!({
+                    "combined_total_pct": ov.summary.combined_total_pct,
+                    "combined_max_dd_pct": ov.summary.combined_max_dd_pct,
+                    "combined_live_dd_max": ov.summary.combined_live_dd_max,
+                    "trades": ov.trades.iter().map(|c| serde_json::json!({
+                        "entry": c.entry_date.to_string(),
+                        "nifty_pnl_pct": c.nifty_pnl_pct,
+                        "midcap_leg_pnl_pct": c.midcap_leg_pnl_pct,
+                        "combined_net_pct": c.combined_net_pct,
+                        "combined_cumulative": c.combined_cumulative,
+                        "combined_live_dd": c.combined_live_dd,
+                    })).collect::<Vec<_>>(),
+                });
+            }
+        }
+        Ok(json)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -245,13 +293,27 @@ async fn main() -> anyhow::Result<()> {
         next_id: Arc::new(AtomicU64::new(1)),
     };
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/health/mem", get(health_mem))
         .route("/backtest", post(run_backtest_ep))
         .route("/optimize", post(optimize_ep))
         .route("/jobs/:id", get(job_ep))
         .with_state(state);
+
+    // Serve the built React UI (if present) so one process = UI + API. API
+    // routes above take precedence; everything else falls back to the SPA.
+    let ui_dir = std::env::var("INTRADAY_UI_DIR").unwrap_or_else(|_| "frontend/dist".into());
+    if std::path::Path::new(&ui_dir).is_dir() {
+        let index = format!("{ui_dir}/index.html");
+        app = app.fallback_service(
+            tower_http::services::ServeDir::new(&ui_dir)
+                .fallback(tower_http::services::ServeFile::new(index)),
+        );
+        tracing::info!("serving UI from {ui_dir}");
+    } else {
+        tracing::info!("no UI dir at {ui_dir} (API-only)");
+    }
 
     let addr = format!("0.0.0.0:{port}");
     tracing::info!("intraday-algo API on {addr} (gate {gate_budget} MB)");

@@ -43,6 +43,7 @@ sha2 = "0.10"
 
 # server / cli
 axum = "0.7"
+tower-http = { version = "0.5", features = ["fs"] }
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
