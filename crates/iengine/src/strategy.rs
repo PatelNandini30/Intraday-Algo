@@ -197,6 +197,23 @@ impl EntryFilter {
     }
 }
 
+/// Spot adjustment: exit the whole trade when the underlying spot moves by the
+/// given amount from entry (rise / fall / both).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpotAdjust {
+    /// "rise" | "fall" | "both"
+    pub dir: SpotDir,
+    pub basis: StopBasis,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpotDir {
+    Rise,
+    Fall,
+    Both,
+}
+
 /// A full strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Strategy {
@@ -211,4 +228,7 @@ pub struct Strategy {
     /// Optional entry filter / fixed-entry gate.
     #[serde(default)]
     pub filter: Option<EntryFilter>,
+    /// Optional spot adjustment (exit whole trade on underlying move).
+    #[serde(default)]
+    pub spot_adjust: Option<SpotAdjust>,
 }

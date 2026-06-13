@@ -12,10 +12,15 @@ use iengine::analytics::TradeAnalytics;
 use iengine::{Analysis, ExitReason, Overlay, TradeLegRow};
 
 const TRADE_HEADERS: &[&str] = &[
-    "Trade", "Leg", "Index", "Entry Date", "Exit Date", "Expiry", "Entry Spot", "Exit Spot",
-    "Type", "Strike", "B/S", "Qty", "Entry Price", "Exit Price", "MAE %", "MFE %", "Net P&L",
-    "% P&L", "Cumulative", "Peak", "DD", "% DD", "Lowest NAV", "Live DD %", "Exit Reason",
+    "Trade", "Leg", "Index", "Entry Date", "Entry Time", "Exit Date", "Exit Time", "Expiry",
+    "Entry Spot", "Exit Spot", "Type", "Strike", "B/S", "Qty", "Entry Price", "Exit Price",
+    "MAE %", "MFE %", "Net P&L", "% P&L", "Cumulative", "Peak", "DD", "% DD", "Lowest NAV",
+    "Live DD %", "Exit Reason",
 ];
+
+fn hhmm(min: u16) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
 
 fn reason_str(r: ExitReason) -> &'static str {
     match r {
@@ -25,6 +30,7 @@ fn reason_str(r: ExitReason) -> &'static str {
         ExitReason::TrailingStop => "TRAIL_SL",
         ExitReason::OverallSl => "OVERALL_SL",
         ExitReason::OverallTarget => "OVERALL_TARGET",
+        ExitReason::SpotAdjust => "SPOT_ADJ",
     }
 }
 
@@ -203,7 +209,9 @@ fn write_trade_sheet(
         ws.write_number(r, c, row.leg_id as f64)?; c += 1;
         ws.write_string(r, c, symbol)?; c += 1;
         ws.write_string_with_format(r, c, &row.entry_date.to_string(), &datef)?; c += 1;
+        ws.write_string(r, c, &hhmm(row.entry_minute))?; c += 1;
         ws.write_string_with_format(r, c, &row.exit_date.to_string(), &datef)?; c += 1;
+        ws.write_string(r, c, &hhmm(row.exit_minute))?; c += 1;
         ws.write_string_with_format(r, c, &row.expiry.to_string(), &datef)?; c += 1;
         num(ws, &mut c, row.entry_spot_x100 as f64 / 100.0, &money)?;
         num(ws, &mut c, row.exit_spot_x100 as f64 / 100.0, &money)?;

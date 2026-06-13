@@ -263,6 +263,7 @@ mod tests {
             }],
             overall: None,
             filter: None,
+            spot_adjust: None,
         }
     }
 

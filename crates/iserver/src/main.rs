@@ -197,6 +197,8 @@ fn analysis_json(a: &iengine::Analysis, skipped: u32) -> Value {
                 "trade_id": t.trade_id,
                 "entry": t.entry_date.to_string(),
                 "exit": t.exit_date.to_string(),
+                "entry_time": hhmm(t.entry_minute),
+                "exit_time": hhmm(t.exit_minute),
                 "pnl_pct": t.pnl_pct,
                 "net_pnl_rupees": t.net_pnl_rupees,
                 "cumulative": t.cumulative,
@@ -421,6 +423,7 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
         slippage_pct: 0.0,
         overall: None,
         filter: None,
+        spot_adjust: None,
         legs,
     })
 }

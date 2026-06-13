@@ -169,7 +169,7 @@ const DEFAULT = {
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
   fixedDates: [],
-  legs: [newLeg("Ce", "Sell"), newLeg("Pe", "Sell")],
+  legs: [newLeg("Ce", "Sell")],
 };
 
 export default function App() {
@@ -461,9 +461,9 @@ export default function App() {
           <div className="tbl-wrap">
             {tab === "trades" && (
               <table>
-                <thead><tr><th>Entry</th><th>Exit</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
+                <thead><tr><th>Entry Date</th><th>Entry Time</th><th>Exit Date</th><th>Exit Time</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
                 <tbody>{res.trades.map((t) => (
-                  <tr key={t.trade_id}><td>{t.entry}</td><td>{t.exit}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
+                  <tr key={t.trade_id}><td>{t.entry}</td><td>{t.entry_time}</td><td>{t.exit}</td><td>{t.exit_time}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
                 ))}</tbody>
               </table>
             )}

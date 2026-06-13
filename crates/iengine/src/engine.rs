@@ -15,8 +15,8 @@ use idata::types::{OptType, PosSide, BARS_PER_DAY};
 use idata::DataStore;
 
 use crate::strategy::{
-    ExpiryType, Leg, OverallBasis, OverallStop, Segment, StopBasis, StopLevel, StopSpec, StrikeMode,
-    Strategy, TrailSpec,
+    ExpiryType, Leg, OverallBasis, OverallStop, Segment, SpotAdjust, SpotDir, StopBasis, StopLevel,
+    StopSpec, StrikeMode, Strategy, TrailSpec,
 };
 
 /// Auxiliary data stores for underlying legs (futures, Midcap-100).
@@ -60,6 +60,8 @@ pub enum ExitReason {
     /// Portfolio-level stop / target (whole trade exits together).
     OverallSl,
     OverallTarget,
+    /// Underlying spot adjustment (whole trade exits together).
+    SpotAdjust,
 }
 
 /// One priced leg of one trade.
@@ -453,6 +455,81 @@ fn leg_traded_expiry(
     }
 }
 
+/// First (day, bar) in the holding window where the underlying spot breaches the
+/// adjustment threshold from entry; `None` if never.
+#[allow(clippy::too_many_arguments)]
+fn compute_spot_cap(
+    store: &DataStore,
+    entry_spot_x100: i64,
+    entry_day: NaiveDate,
+    entry_bar: u16,
+    exit_day: NaiveDate,
+    exit_bar: u16,
+    adj: &SpotAdjust,
+) -> Option<(NaiveDate, u16)> {
+    let amt = match adj.basis {
+        StopBasis::Pct => entry_spot_x100 as f64 * adj.value / 100.0,
+        StopBasis::Points => adj.value * 100.0,
+    };
+    let rise = entry_spot_x100 as f64 + amt;
+    let fall = entry_spot_x100 as f64 - amt;
+    let days = store.trading().days();
+    let i0 = days.binary_search(&entry_day).ok()?;
+    let i1 = days.binary_search(&exit_day).ok()?;
+    for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+        let snap = match store.day(*day) {
+            Some(s) => s,
+            None => continue,
+        };
+        let start = if di == i0 { entry_bar + 1 } else { 0 };
+        let end = if di == i1 { exit_bar } else { BARS_PER_DAY - 1 };
+        for bar in start..=end {
+            if let Some(s) = snap.spot_bar(bar) {
+                let c = s[3] as f64;
+                let hit = match adj.dir {
+                    SpotDir::Rise => c >= rise,
+                    SpotDir::Fall => c <= fall,
+                    SpotDir::Both => c >= rise || c <= fall,
+                };
+                if hit {
+                    return Some((*day, bar));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Truncate any scheduled-time leg exits to the spot-adjustment bar.
+fn truncate_to_cap(rows: &mut [TradeLegRow], cap: (NaiveDate, u16), store: &DataStore, strat: &Strategy) {
+    let (cd, cb) = cap;
+    for r in rows.iter_mut() {
+        if r.exit_reason != ExitReason::Time {
+            continue; // an earlier stop already won
+        }
+        let r_bar = r.exit_minute - idata::types::SESSION_START_MIN;
+        if (r.exit_date, r_bar) <= (cd, cb) {
+            continue; // already exits at/before the cap
+        }
+        let exp = to_days(r.expiry);
+        if let Some(snap) = store.day(cd) {
+            if let Some(b) = snap.contract_bar(exp, r.strike_x100, r.opt, cb) {
+                let raw = b.close as i64;
+                r.raw_exit_x100 = raw;
+                r.exit_x100 = apply_slippage(raw, r.side, false, strat.slippage_pct);
+                r.net_pnl_x100 = match r.side {
+                    PosSide::Sell => r.entry_x100 - r.exit_x100,
+                    PosSide::Buy => r.exit_x100 - r.entry_x100,
+                };
+                r.exit_date = cd;
+                r.exit_minute = idata::types::SESSION_START_MIN + cb;
+                r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
+                r.exit_reason = ExitReason::SpotAdjust;
+            }
+        }
+    }
+}
+
 /// Run a backtest over `[from, to]` (options-only; no aux stores).
 pub fn run_backtest(
     store: &DataStore,
@@ -509,6 +586,18 @@ pub fn run_backtest_aux(
 
         trade_id += 1;
 
+        // Spot-adjustment cap (whole-trade exit on underlying breach), from leg[0].
+        let spot_cap = strat.spot_adjust.as_ref().and_then(|adj| {
+            let l0 = &strat.legs[0];
+            let exp0 = leg_traded_expiry(cal, cycle, l0.expiry)?;
+            let ed = trading.trading_day_before(exp0, l0.entry.days_before_expiry)?;
+            let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
+            let eb = l0.entry.bar()?;
+            let xb = l0.exit.bar()?;
+            let espot = store.day(ed)?.spot_bar(eb)?[3] as i64;
+            compute_spot_cap(store, espot, ed, eb, xd, xb, adj)
+        });
+
         let pending: Option<Vec<TradeLegRow>> = match &strat.overall {
             Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id),
             None => {
@@ -538,6 +627,9 @@ pub fn run_backtest_aux(
                     }
                 }
                 if ok {
+                    if let Some(c) = spot_cap {
+                        truncate_to_cap(&mut rows, c, store, strat);
+                    }
                     Some(rows)
                 } else {
                     None
@@ -1235,7 +1327,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None }
     }
 
     #[test]
