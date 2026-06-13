@@ -77,6 +77,21 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Migrate an index-only spot series (no options) -> spot-only snapshots.
+    MigrateIndex {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        spot_file: String,
+        #[arg(long, default_value = DEFAULT_FROM)]
+        from: String,
+        #[arg(long, default_value = DEFAULT_TO)]
+        to: String,
+        #[arg(long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
     /// Run a single backtest from a strategy JSON file.
     Backtest {
         #[arg(long)]
@@ -177,6 +192,21 @@ fn main() -> anyhow::Result<()> {
                 rep.bars_total,
                 rep.contracts_files_scanned
             );
+            Ok(())
+        }
+        Cmd::MigrateIndex { symbol, spot_file, from, to, data_dir, force } => {
+            let from_d = idata::dates::parse_iso(&from).ok_or_else(|| anyhow::anyhow!("bad --from"))?;
+            let to_d = idata::dates::parse_iso(&to).ok_or_else(|| anyhow::anyhow!("bad --to"))?;
+            let n = idata::migrate_index_spot(
+                &symbol,
+                std::path::Path::new(&spot_file),
+                from_d,
+                to_d,
+                std::path::Path::new(&data_dir),
+                idata::BARS_PER_DAY,
+                force,
+            )?;
+            println!("index migrate {symbol}: {n} spot-only days written");
             Ok(())
         }
         Cmd::Backtest {

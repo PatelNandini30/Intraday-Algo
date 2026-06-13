@@ -382,6 +382,74 @@ pub fn run_migration(cfg: &MigrateConfig) -> anyhow::Result<MigrateReport> {
     Ok(report)
 }
 
+/// Ingest an index-only spot series (no options) into spot-only `ITDS2`
+/// snapshots — used for overlay indices like `NIFTYMIDCAP100`. The engine's
+/// overlay reads `spot_bar` from these.
+pub fn migrate_index_spot(
+    symbol: &str,
+    spot_file: &Path,
+    from: NaiveDate,
+    to: NaiveDate,
+    data_dir: &Path,
+    minute_count: u16,
+    force: bool,
+) -> anyhow::Result<usize> {
+    let symbol_dir = data_dir.join(symbol);
+    let snap_dir = symbol_dir.join("snapshots");
+    std::fs::create_dir_all(&snap_dir)?;
+    let manifest = Manifest::open(data_dir)?;
+    let mc = minute_count as usize;
+
+    let mut by_day: HashMap<i32, Vec<i32>> = HashMap::new();
+    let kept = for_each_bar_file(spot_file, from, to, |b: RawBar| {
+        let day = by_day
+            .entry(to_days(b.date))
+            .or_insert_with(|| vec![crate::snapshot::MISSING; mc * 4]);
+        let i = b.bar as usize * 4;
+        if i + 3 < day.len() {
+            day[i] = b.open;
+            day[i + 1] = b.high;
+            day[i + 2] = b.low;
+            day[i + 3] = b.close;
+        }
+    })?;
+    tracing::info!("index {symbol}: {kept} spot bars across {} days", by_day.len());
+
+    let now = Utc::now().to_rfc3339();
+    let mut days = 0usize;
+    let mut sorted: Vec<i32> = by_day.keys().copied().collect();
+    sorted.sort_unstable();
+    for day in sorted {
+        let date = from_days(day);
+        let iso = date.format("%Y-%m-%d").to_string();
+        if !force && manifest.is_done(symbol, &iso) {
+            continue;
+        }
+        let mut bld = DaySnapshotBuilder::new(symbol, day, minute_count, SESSION_START_MIN);
+        let spot = &by_day[&day];
+        for bar in 0..minute_count {
+            let i = bar as usize * 4;
+            if spot[i] != crate::snapshot::MISSING {
+                bld.set_spot(bar, spot[i], spot[i + 1], spot[i + 2], spot[i + 3]);
+            }
+        }
+        let bytes = bld.to_bytes();
+        let sha = {
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            format!("{:x}", h.finalize())
+        };
+        let out_path = snap_dir.join(format!("{iso}.its2"));
+        write_atomic(&out_path, &bytes)?;
+        manifest.record(symbol, &iso, &out_path.to_string_lossy(), 0, 0, &sha, &now)?;
+        days += 1;
+    }
+    // Index has no options → empty expiry map (keeps DataStore::open happy).
+    std::fs::write(symbol_dir.join("expiries.json"), b"{}")?;
+    tracing::info!("index {symbol}: {days} spot-only snapshots written");
+    Ok(days)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;

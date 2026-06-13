@@ -23,6 +23,6 @@ pub mod migrate;
 pub use calendar::{ExpiryCalendar, ExpiryKind, TradingCalendar};
 pub use loader::DataStore;
 pub use manifest::Manifest;
-pub use migrate::{run_migration, MigrateConfig, MigrateReport};
+pub use migrate::{migrate_index_spot, run_migration, MigrateConfig, MigrateReport};
 pub use snapshot::{Bar, DaySnapshotBuilder, SnapshotReader};
 pub use types::{OptType, PosSide, Px, BARS_PER_DAY, SESSION_END_MIN, SESSION_START_MIN};

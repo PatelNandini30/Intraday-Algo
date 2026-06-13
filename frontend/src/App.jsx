@@ -163,7 +163,7 @@ const DEFAULT = {
   entryDte: 1, exitDte: 0, entryTime: "09:20", exitTime: "15:15",
   weekdays: [{ n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true }, { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true }, { n: 5, label: "Fri", on: true }],
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
-  mcOn: false, mcSymbol: "MIDCPNIFTY", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
+  mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   legs: [newLeg("Ce", "Sell"), newLeg("Pe", "Sell")],
 };
 
