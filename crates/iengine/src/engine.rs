@@ -299,14 +299,22 @@ pub fn run_backtest(
     let mut trade_id: u32 = 0;
 
     let expiries = cycle_expiries(store, &strat.legs[0])?;
+    // Data coverage bounds: an expiry whose schedule falls outside the available
+    // trading days would be clamped by `trading_day_before` to the nearest day,
+    // fabricating bogus same-day trades. Skip expiries beyond coverage.
+    let first_day = *trading.days().first().unwrap();
+    let last_day = *trading.days().last().unwrap();
 
     for expiry in expiries {
+        if expiry > last_day {
+            continue; // settlement window not in the data
+        }
         let anchor =
             match trading.trading_day_before(expiry, strat.legs[0].entry.days_before_expiry) {
                 Some(d) => d,
                 None => continue,
             };
-        if anchor < from || anchor > to {
+        if anchor < from || anchor > to || anchor < first_day {
             continue;
         }
 
