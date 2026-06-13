@@ -1,9 +1,178 @@
-//! `ireport` — Excel/ZIP output via `rust_xlsxwriter`, streaming to disk
-//! (constant memory, OOM-safety Layer 2).
+//! `ireport` — Excel/ZIP output via `rust_xlsxwriter`, written to disk or a
+//! buffer (constant memory; OOM-safety Layer 2).
 //!
-//! Reproduces the EOD workbook: dynamic tradesheet columns, 3-block summary,
-//! the patch-wise 4th tab, and the optimizer's per-combo XLSX + master summary
-//! + ZIP. Build-out in PLAN phase 5.
+//! Reproduces the EOD workbook shape: a dynamic Trade Sheet (trade-level fields
+//! on the first leg row) + a Summary sheet. The patch-wise 4th tab and the
+//! Midcap overlay columns are follow-ups.
 
-/// Placeholder marker until the workbook writer lands.
-pub const REPORT_FORMAT_VERSION: u32 = 1;
+use anyhow::Result;
+use rust_xlsxwriter::{Format, Workbook};
+
+use iengine::analytics::TradeAnalytics;
+use iengine::{Analysis, ExitReason, TradeLegRow};
+
+const TRADE_HEADERS: &[&str] = &[
+    "Trade", "Leg", "Index", "Entry Date", "Exit Date", "Expiry", "Entry Spot", "Exit Spot",
+    "Type", "Strike", "B/S", "Qty", "Entry Price", "Exit Price", "MAE %", "MFE %", "Net P&L",
+    "% P&L", "Cumulative", "Peak", "DD", "% DD", "Lowest NAV", "Live DD %", "Exit Reason",
+];
+
+fn reason_str(r: ExitReason) -> &'static str {
+    match r {
+        ExitReason::Time => "TIME",
+        ExitReason::StopLoss => "SL",
+        ExitReason::Target => "TARGET",
+        ExitReason::TrailingStop => "TRAIL_SL",
+    }
+}
+
+/// Build the workbook in memory and return the .xlsx bytes.
+pub fn workbook_bytes(symbol: &str, rows: &[TradeLegRow], analysis: &Analysis) -> Result<Vec<u8>> {
+    let mut wb = Workbook::new();
+    write_trade_sheet(&mut wb, symbol, rows, analysis)?;
+    write_summary_sheet(&mut wb, symbol, analysis)?;
+    Ok(wb.save_to_buffer()?)
+}
+
+/// Write the workbook directly to a path (streamed by the library).
+pub fn write_workbook(
+    path: &std::path::Path,
+    symbol: &str,
+    rows: &[TradeLegRow],
+    analysis: &Analysis,
+) -> Result<()> {
+    let mut wb = Workbook::new();
+    write_trade_sheet(&mut wb, symbol, rows, analysis)?;
+    write_summary_sheet(&mut wb, symbol, analysis)?;
+    wb.save(path)?;
+    Ok(())
+}
+
+fn write_trade_sheet(
+    wb: &mut Workbook,
+    symbol: &str,
+    rows: &[TradeLegRow],
+    analysis: &Analysis,
+) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Trade Sheet")?;
+
+    let hdr = Format::new().set_bold();
+    let money = Format::new().set_num_format("#,##0.00");
+    let pct = Format::new().set_num_format("0.00");
+    let datef = Format::new();
+
+    for (c, h) in TRADE_HEADERS.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, *h, &hdr)?;
+    }
+
+    // Trade-level analytics keyed by trade id.
+    use std::collections::HashMap;
+    let agg: HashMap<u32, &TradeAnalytics> =
+        analysis.trades.iter().map(|t| (t.trade_id, t)).collect();
+
+    // Canonical order: entry date, trade, leg.
+    let mut order: Vec<&TradeLegRow> = rows.iter().collect();
+    order.sort_by(|a, b| {
+        a.entry_date
+            .cmp(&b.entry_date)
+            .then(a.trade_id.cmp(&b.trade_id))
+            .then(a.leg_id.cmp(&b.leg_id))
+    });
+
+    let mut last_trade: Option<u32> = None;
+    let mut r: u32 = 1;
+    for row in order {
+        let first_leg = last_trade != Some(row.trade_id);
+        last_trade = Some(row.trade_id);
+
+        let mut c = 0u16;
+        let mut num = |ws: &mut rust_xlsxwriter::Worksheet, col: &mut u16, v: f64, f: &Format| -> Result<()> {
+            ws.write_number_with_format(r, *col, v, f)?;
+            *col += 1;
+            Ok(())
+        };
+        ws.write_number(r, c, row.trade_id as f64)?; c += 1;
+        ws.write_number(r, c, row.leg_id as f64)?; c += 1;
+        ws.write_string(r, c, symbol)?; c += 1;
+        ws.write_string_with_format(r, c, &row.entry_date.to_string(), &datef)?; c += 1;
+        ws.write_string_with_format(r, c, &row.exit_date.to_string(), &datef)?; c += 1;
+        ws.write_string_with_format(r, c, &row.expiry.to_string(), &datef)?; c += 1;
+        num(ws, &mut c, row.entry_spot_x100 as f64 / 100.0, &money)?;
+        num(ws, &mut c, row.exit_spot_x100 as f64 / 100.0, &money)?;
+        ws.write_string(r, c, match row.opt { idata::OptType::Ce => "CE", idata::OptType::Pe => "PE" })?; c += 1;
+        num(ws, &mut c, row.strike_x100 as f64 / 100.0, &money)?;
+        ws.write_string(r, c, match row.side { idata::PosSide::Buy => "B", idata::PosSide::Sell => "S" })?; c += 1;
+        ws.write_number(r, c, row.qty as f64)?; c += 1;
+        num(ws, &mut c, row.entry_x100 as f64 / 100.0, &money)?;
+        num(ws, &mut c, row.exit_x100 as f64 / 100.0, &money)?;
+        num(ws, &mut c, row.mae_pct, &pct)?;
+        num(ws, &mut c, row.mfe_pct, &pct)?;
+
+        // Trade-level fields on the first leg only.
+        if first_leg {
+            if let Some(t) = agg.get(&row.trade_id) {
+                num(ws, &mut c, t.net_pnl_rupees, &money)?;
+                num(ws, &mut c, t.pnl_pct, &pct)?;
+                num(ws, &mut c, t.cumulative, &money)?;
+                num(ws, &mut c, t.peak, &money)?;
+                num(ws, &mut c, t.dd, &money)?;
+                num(ws, &mut c, t.dd_pct, &pct)?;
+                num(ws, &mut c, t.lowest_nav, &money)?;
+                num(ws, &mut c, t.live_dd, &pct)?;
+            } else {
+                c += 8;
+            }
+        } else {
+            c += 8;
+        }
+        ws.write_string(r, c, reason_str(row.exit_reason))?;
+        r += 1;
+    }
+    ws.set_freeze_panes(1, 0)?;
+    Ok(())
+}
+
+fn write_summary_sheet(wb: &mut Workbook, symbol: &str, analysis: &Analysis) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Summary")?;
+    let title = Format::new().set_bold();
+    let s = &analysis.summary;
+
+    ws.write_string_with_format(0, 0, &format!("{symbol} — Backtest Summary"), &title)?;
+    let mut r = 2u32;
+    let mut kv = |ws: &mut rust_xlsxwriter::Worksheet, label: &str, val: f64| -> Result<()> {
+        ws.write_string(r, 0, label)?;
+        ws.write_number(r, 1, val)?;
+        r += 1;
+        Ok(())
+    };
+    kv(ws, "Trades", s.num_trades as f64)?;
+    kv(ws, "Total P&L (₹)", s.total_pnl_rupees)?;
+    kv(ws, "Total P&L (% NAV)", s.total_pnl_pct)?;
+    kv(ws, "Win %", s.win_pct)?;
+    kv(ws, "Loss %", s.loss_pct)?;
+    kv(ws, "Avg Win %", s.avg_win_pct)?;
+    kv(ws, "Avg Loss %", s.avg_loss_pct)?;
+    kv(ws, "Max Drawdown %", s.max_dd_pct)?;
+    kv(ws, "CAGR %", s.cagr)?;
+    kv(ws, "CAR / MDD", s.car_mdd)?;
+    kv(ws, "Live DD Max %", s.live_dd_max)?;
+    kv(ws, "Live DD Avg %", s.live_dd_avg)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_nonempty_workbook() {
+        // Empty analysis still produces a valid workbook.
+        let a = Analysis::default();
+        let bytes = workbook_bytes("NIFTY", &[], &a).unwrap();
+        // xlsx is a zip → starts with "PK".
+        assert!(bytes.len() > 100);
+        assert_eq!(&bytes[0..2], b"PK");
+    }
+}
