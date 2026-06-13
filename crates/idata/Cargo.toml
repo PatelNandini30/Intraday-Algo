@@ -17,3 +17,5 @@ rayon.workspace = true
 ahash.workspace = true
 arrow.workspace = true
 parquet.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true

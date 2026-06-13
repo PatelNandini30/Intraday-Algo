@@ -5,6 +5,8 @@
 //! the `GlobalDataFeed Date Wise Data` source, which predates the per-contract
 //! CSVs that start 2023-09-28).
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 /// Default ingest window for the first test iteration.
@@ -13,6 +15,31 @@ const DEFAULT_TO: &str = "2026-12-31";
 
 /// Default local data root (separate from the EOD app).
 const DEFAULT_DATA_DIR: &str = "/data/intraday";
+
+/// GVFS-mounted Zerodha SMB share root (verified this session).
+const SMB_BASE: &str =
+    "/run/user/1000/gvfs/smb-share:server=192.168.4.50,share=share";
+
+fn default_primary_options(symbol: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{SMB_BASE}/AAKASH/zerodha-data-processed/NFO_PREPARED/INDICES-OPTION/{symbol}"
+    ))
+}
+
+fn default_fallback_options(symbol: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{SMB_BASE}/Manan Pujara/Breezeapi data/cleaned_csvs/Zerodha/{symbol}"
+    ))
+}
+
+fn default_spot_file(symbol: &str) -> PathBuf {
+    let base = format!("{SMB_BASE}/AAKASH/zerodha-data-processed");
+    let name = match symbol {
+        "MIDCPNIFTY" => "NIFTYMIDSELECT.csv",
+        _ => "NIFTY 50.csv",
+    };
+    PathBuf::from(format!("{base}/{name}"))
+}
 
 #[derive(Parser)]
 #[command(name = "intraday", version, about = "Pure-Rust intraday backtester")]
@@ -46,6 +73,9 @@ enum Cmd {
         /// Real spot/index CSV.
         #[arg(long)]
         spot_file: Option<String>,
+        /// Rebuild days even if already in the manifest.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Run a single backtest from a strategy JSON file.
     Backtest {
@@ -78,10 +108,51 @@ fn main() -> anyhow::Result<()> {
             from,
             to,
             data_dir,
-            ..
+            options_dir,
+            fallback_dir,
+            spot_file,
+            force,
         } => {
-            tracing::info!(%symbol, %from, %to, %data_dir, "migrate: not yet implemented (Phase 1)");
-            anyhow::bail!("migrate not yet implemented — Phase 1 in progress");
+            let from_d = idata::dates::parse_iso(&from)
+                .ok_or_else(|| anyhow::anyhow!("bad --from date: {from}"))?;
+            let to_d = idata::dates::parse_iso(&to)
+                .ok_or_else(|| anyhow::anyhow!("bad --to date: {to}"))?;
+
+            let primary = options_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_primary_options(&symbol));
+            let fallback = fallback_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_fallback_options(&symbol));
+            let spot = spot_file
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_spot_file(&symbol));
+
+            tracing::info!(
+                "migrate {symbol} {from}..{to}\n  primary:  {}\n  fallback: {}\n  spot:     {}\n  store:    {}",
+                primary.display(), fallback.display(), spot.display(), data_dir
+            );
+
+            let cfg = idata::MigrateConfig {
+                symbol: symbol.clone(),
+                from: from_d,
+                to: to_d,
+                data_dir: PathBuf::from(&data_dir),
+                options_dirs: vec![primary, fallback],
+                spot_file: spot,
+                minute_count: idata::BARS_PER_DAY,
+                force,
+            };
+            let rep = idata::run_migration(&cfg)?;
+            println!(
+                "migrate done: {} days written, {} skipped, {} expiries, {} bars, {} contract files scanned",
+                rep.days_written,
+                rep.days_skipped,
+                rep.expiries.len(),
+                rep.bars_total,
+                rep.contracts_files_scanned
+            );
+            Ok(())
         }
         Cmd::Backtest { .. } => anyhow::bail!("backtest not yet implemented — Phase 2"),
         Cmd::Optimize { .. } => anyhow::bail!("optimize not yet implemented — Phase 6"),
