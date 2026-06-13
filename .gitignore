@@ -1,0 +1,22 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# frontend
+/frontend/node_modules
+/frontend/dist
+
+# local data / artifacts (never commit market data)
+/data
+*.its2
+*.parquet
+*.xlsx
+*.zip
+*.sqlite
+*.sqlite-*
+
+# editor
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,65 @@
+# intraday-algo — independent, pure-Rust intraday (1-min) backtester + optimizer.
+# Separate from the EOD app: own ports, own datastore, no Python/Postgres/Redis.
+[workspace]
+resolver = "2"
+members = [
+    "crates/idata",
+    "crates/iengine",
+    "crates/ioptim",
+    "crates/ireport",
+    "crates/iserver",
+    "crates/icli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+authors = ["intraday-algo"]
+license = "proprietary"
+
+# Shared dependency versions. Crates opt in to the subset they need; unreferenced
+# deps are not compiled, so the initial scaffold builds fast.
+[workspace.dependencies]
+# core
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# data layer
+arrow = "53"
+parquet = "53"
+memmap2 = "0.9"
+csv = "1.3"
+rayon = "1.10"
+ahash = "0.8"
+
+# server / cli
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+
+# reporting
+rust_xlsxwriter = "0.79"
+zip = "2"
+
+# allocator (Layer 5 of the OOM-safety design)
+mimalloc = "0.1"
+
+# internal crates
+idata = { path = "crates/idata" }
+iengine = { path = "crates/iengine" }
+ioptim = { path = "crates/ioptim" }
+ireport = { path = "crates/ireport" }
+
+# Release profile tuned for the hot per-minute scan + parallel optimizer.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

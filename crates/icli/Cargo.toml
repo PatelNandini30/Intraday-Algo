@@ -1,0 +1,22 @@
+[package]
+name = "icli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "intraday"
+path = "src/main.rs"
+
+[dependencies]
+idata.workspace = true
+iengine.workspace = true
+ioptim.workspace = true
+ireport.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

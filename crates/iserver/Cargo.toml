@@ -1,0 +1,25 @@
+[package]
+name = "iserver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "iserver"
+path = "src/main.rs"
+
+[dependencies]
+idata.workspace = true
+iengine.workspace = true
+ioptim.workspace = true
+ireport.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+mimalloc.workspace = true
