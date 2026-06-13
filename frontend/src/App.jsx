@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { Plus, Trash2, Play, Sun, Moon, Clock, Download } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
@@ -9,6 +9,7 @@ const num = (v, d = 2) => (v == null || isNaN(v) ? "-" : Number(v).toFixed(d));
 const cls = (v) => (v >= 0 ? "pos" : "neg");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const parseNums = (str) => (str || "").split(",").map((x) => x.trim()).filter(Boolean).map(Number).filter((x) => !isNaN(x));
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const INDEXES = ["NIFTY", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY"];
 const EXPIRIES = [["Weekly", "Weekly"], ["NextWeekly", "Next Weekly"], ["Monthly", "Monthly"], ["NextMonthly", "Next Monthly"]];
@@ -246,6 +247,12 @@ export default function App() {
   const sm = res?.summary;
   const equity = res ? res.trades.map((t) => ({ x: t.entry, cum: t.cumulative })) : [];
   const ddData = res ? res.trades.map((t) => ({ x: t.entry, dd: t.dd_pct })) : [];
+  const monthly = useMemo(() => {
+    if (!res) return null;
+    const m = {};
+    res.trades.forEach((t) => { const [y, mo] = t.entry.split("-"); (m[y] = m[y] || Array(12).fill(0))[+mo - 1] += t.pnl_pct; });
+    return m;
+  }, [res]);
 
   return (
     <>
@@ -367,6 +374,15 @@ export default function App() {
             <Tile k="Win Rate" v={num(sm.win_pct, 1) + "%"} c={sm.win_pct >= 50 ? "pos" : "neg"} />
             <Tile k="Max DD" v={num(sm.max_dd_pct) + "%"} c="neg" />
             <Tile k="CAGR" v={num(sm.cagr) + "%"} c={cls(sm.cagr)} />
+            <Tile k="Avg Win" v={num(sm.avg_win_pct) + "%"} c="pos" />
+            <Tile k="Avg Loss" v={num(sm.avg_loss_pct) + "%"} c="neg" />
+            <Tile k="Expectancy" v={num(sm.expectancy) + "%"} c={cls(sm.expectancy)} />
+            <Tile k="Profit Factor" v={num(sm.profit_factor)} />
+            <Tile k="Reward:Risk" v={num(sm.reward_to_risk)} />
+            <Tile k="CAR/MDD" v={num(sm.car_mdd)} />
+            <Tile k="Live DD" v={num(sm.live_dd_max) + "%"} c="neg" />
+            <Tile k="Win Streak" v={sm.max_win_streak} c="pos" />
+            <Tile k="Loss Streak" v={sm.max_loss_streak} c="neg" />
           </div>
 
           <div className="chart-panel">
@@ -392,6 +408,30 @@ export default function App() {
               </AreaChart>
             </ResponsiveContainer>
           </div>
+
+          {monthly && (
+            <div className="chart-panel">
+              <h4>Monthly Returns (NAV %)</h4>
+              <div style={{ overflowX: "auto" }}>
+                <table>
+                  <thead><tr><th>Year</th>{MONTHS.map((m) => <th key={m}>{m}</th>)}<th>Total</th></tr></thead>
+                  <tbody>
+                    {Object.keys(monthly).sort().map((y) => {
+                      const row = monthly[y];
+                      const tot = row.reduce((a, b) => a + b, 0);
+                      return (
+                        <tr key={y}>
+                          <td>{y}</td>
+                          {row.map((v, i) => <td key={i} className={v ? cls(v) : ""}>{v ? num(v) : "·"}</td>)}
+                          <td className={cls(tot)}><b>{num(tot)}</b></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           </>)}
 

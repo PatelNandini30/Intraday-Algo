@@ -44,6 +44,13 @@ pub struct Summary {
     pub car_mdd: f64,
     pub live_dd_max: f64,
     pub live_dd_avg: f64,
+    pub expectancy: f64,
+    pub profit_factor: f64,
+    pub reward_to_risk: f64,
+    pub max_win_pct: f64,
+    pub max_loss_pct: f64,
+    pub max_win_streak: u32,
+    pub max_loss_streak: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,6 +273,20 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
     let cagr = ((final_nav / 100.0).powf(1.0 / years) - 1.0) * 100.0;
     let car_mdd = if max_dd_pct.abs() > 1e-9 { (cagr / 100.0) / max_dd_pct.abs() } else { 0.0 };
 
+    let gross_win: f64 = wins.iter().sum();
+    let gross_loss: f64 = losses.iter().sum::<f64>().abs();
+    let profit_factor = if gross_loss > 1e-9 { gross_win / gross_loss } else { 0.0 };
+    let reward_to_risk = if avg_loss_pct.abs() > 1e-9 { avg_win_pct / avg_loss_pct.abs() } else { 0.0 };
+    let expectancy = total_pnl_pct / n as f64; // average %P&L per trade
+    let max_win_pct = wins.iter().cloned().fold(0.0, f64::max);
+    let max_loss_pct = losses.iter().cloned().fold(0.0, f64::min);
+    // win/loss streaks (chronological).
+    let (mut mw, mut ml2, mut cw, mut clo) = (0u32, 0u32, 0u32, 0u32);
+    for t in trades {
+        if t.pnl_pct > 0.0 { cw += 1; clo = 0; } else if t.pnl_pct < 0.0 { clo += 1; cw = 0; }
+        mw = mw.max(cw); ml2 = ml2.max(clo);
+    }
+
     Summary {
         num_trades: n,
         total_pnl_rupees,
@@ -279,6 +300,13 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
         car_mdd,
         live_dd_max,
         live_dd_avg,
+        expectancy,
+        profit_factor,
+        reward_to_risk,
+        max_win_pct,
+        max_loss_pct,
+        max_win_streak: mw,
+        max_loss_streak: ml2,
     }
 }
 
