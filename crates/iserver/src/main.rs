@@ -18,6 +18,12 @@ use axum::{Json, Router};
 use mimalloc::MiMalloc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::ipc::writer::StreamWriter;
+use arrow::record_batch::RecordBatch;
+use iengine::{run_intraday, ExpiryType, Leg, Segment, StopBasis, StopLevel, StopSpec, StrikeMode, TimingSpec};
 use tokio::sync::{Mutex, Semaphore};
 
 use idata::DataStore;
@@ -273,6 +279,197 @@ async fn job_ep(
     jobs.get(&id).cloned().map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
+// ---- ShellQuant intraday contract adapter ---------------------------------
+#[derive(Deserialize)]
+struct IStrike {
+    #[allow(dead_code)]
+    mode: String,
+    #[serde(default)]
+    value: i64,
+}
+#[derive(Deserialize)]
+struct ILevel {
+    #[serde(rename = "type")]
+    kind: String,
+    value: f64,
+}
+#[derive(Deserialize)]
+struct ILeg {
+    opt_type: String,
+    action: String,
+    strike_selection: IStrike,
+    expiry: String,
+    #[serde(default = "one")]
+    quantity: u32,
+    #[serde(default)]
+    sl: Option<ILevel>,
+    #[serde(default)]
+    target: Option<ILevel>,
+}
+fn one() -> u32 {
+    1
+}
+#[derive(Deserialize)]
+struct IntradayReq {
+    symbol: String,
+    date_from: chrono::NaiveDate,
+    date_to: chrono::NaiveDate,
+    entry_time: String,
+    square_off_time: String,
+    legs: Vec<ILeg>,
+}
+
+fn lot_size_for(symbol: &str) -> i64 {
+    match symbol {
+        "BANKNIFTY" => 35,
+        "FINNIFTY" => 65,
+        "MIDCPNIFTY" => 120,
+        _ => 75, // NIFTY
+    }
+}
+
+fn strike_mode(opt: idata::OptType, value: i64) -> StrikeMode {
+    use idata::OptType::*;
+    if value == 0 {
+        return StrikeMode::Atm;
+    }
+    match opt {
+        Ce => if value > 0 { StrikeMode::Otm(value as u32) } else { StrikeMode::Itm((-value) as u32) },
+        Pe => if value > 0 { StrikeMode::Itm(value as u32) } else { StrikeMode::Otm((-value) as u32) },
+    }
+}
+
+fn level(l: &ILevel) -> StopLevel {
+    StopLevel {
+        basis: if l.kind.eq_ignore_ascii_case("points") { StopBasis::Points } else { StopBasis::Pct },
+        value: l.value,
+    }
+}
+
+fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
+    let emin = idata::types::clock_to_min(&req.entry_time).ok_or_else(|| anyhow::anyhow!("bad entry_time"))?;
+    let xmin = idata::types::clock_to_min(&req.square_off_time).ok_or_else(|| anyhow::anyhow!("bad square_off_time"))?;
+    let legs = req
+        .legs
+        .iter()
+        .map(|l| -> anyhow::Result<Leg> {
+            let opt = idata::OptType::parse(&l.opt_type).ok_or_else(|| anyhow::anyhow!("bad opt_type"))?;
+            let side = idata::PosSide::parse(&l.action).ok_or_else(|| anyhow::anyhow!("bad action"))?;
+            let expiry = match l.expiry.to_uppercase().as_str() {
+                "WEEKLY" => ExpiryType::Weekly,
+                "NEXT_WEEKLY" => ExpiryType::NextWeekly,
+                "MONTHLY" => ExpiryType::Monthly,
+                "NEXT_MONTHLY" => ExpiryType::NextMonthly,
+                _ => ExpiryType::Weekly,
+            };
+            Ok(Leg {
+                segment: Segment::Options,
+                opt_type: opt,
+                side,
+                lots: l.quantity.max(1),
+                expiry,
+                strike: strike_mode(opt, l.strike_selection.value),
+                entry: TimingSpec { days_before_expiry: 0, minute_of_day: emin },
+                exit: TimingSpec { days_before_expiry: 0, minute_of_day: xmin },
+                stop: StopSpec { sl: l.sl.as_ref().map(level), target: l.target.as_ref().map(level), trail: None },
+                re_entry: None,
+                ul_hypothetical: false,
+                ul_cost: 0.0,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Strategy {
+        symbol: req.symbol.clone(),
+        lot_size: lot_size_for(&req.symbol),
+        slippage_pct: 0.0,
+        overall: None,
+        filter: None,
+        legs,
+    })
+}
+
+fn hhmm(min: u16) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+/// Encode the tradesheet as Arrow IPC stream bytes (the schema the ShellQuant
+/// `arrowDecoder` expects).
+fn encode_tradesheet(rows: &[iengine::TradeLegRow], symbol: &str) -> anyhow::Result<Vec<u8>> {
+    let sv = |f: &dyn Fn(&iengine::TradeLegRow) -> String| -> ArrayRef {
+        Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+    };
+    let fv = |f: &dyn Fn(&iengine::TradeLegRow) -> f64| -> ArrayRef {
+        Arc::new(Float64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
+    };
+
+    let schema = Schema::new(vec![
+        Field::new("date", DataType::Utf8, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("expiry", DataType::Utf8, false),
+        Field::new("strike", DataType::Float64, false),
+        Field::new("opt_type", DataType::Utf8, false),
+        Field::new("action", DataType::Utf8, false),
+        Field::new("entry_time", DataType::Utf8, false),
+        Field::new("entry_price", DataType::Float64, false),
+        Field::new("exit_time", DataType::Utf8, false),
+        Field::new("exit_price", DataType::Float64, false),
+        Field::new("exit_reason", DataType::Utf8, false),
+        Field::new("quantity", DataType::Int64, false),
+        Field::new("pnl", DataType::Float64, false),
+        Field::new("mae", DataType::Float64, false),
+        Field::new("mfe", DataType::Float64, false),
+    ]);
+    let sym = symbol.to_string();
+    let cols: Vec<ArrayRef> = vec![
+        sv(&|r| r.entry_date.to_string()),
+        Arc::new(StringArray::from(vec![sym.clone(); rows.len()])),
+        sv(&|r| r.expiry.to_string()),
+        fv(&|r| r.strike_x100 as f64 / 100.0),
+        sv(&|r| match r.opt { idata::OptType::Ce => "CE".into(), idata::OptType::Pe => "PE".into() }),
+        sv(&|r| match r.side { idata::PosSide::Buy => "BUY".into(), idata::PosSide::Sell => "SELL".into() }),
+        sv(&|r| hhmm(r.entry_minute)),
+        fv(&|r| r.entry_x100 as f64 / 100.0),
+        sv(&|r| hhmm(r.exit_minute)),
+        fv(&|r| r.exit_x100 as f64 / 100.0),
+        sv(&|r| format!("{:?}", r.exit_reason)),
+        Arc::new(Int64Array::from(rows.iter().map(|r| r.qty).collect::<Vec<_>>())),
+        fv(&|r| (r.net_pnl_x100 as f64 / 100.0) * r.qty as f64),
+        fv(&|r| r.mae_pct),
+        fv(&|r| r.mfe_pct),
+    ];
+    let batch = RecordBatch::try_new(Arc::new(schema), cols)?;
+    let mut buf = Vec::new();
+    {
+        let mut w = StreamWriter::try_new(&mut buf, &batch.schema())?;
+        w.write(&batch)?;
+        w.finish()?;
+    }
+    Ok(buf)
+}
+
+async fn intraday_backtest_ep(
+    State(st): State<AppState>,
+    Json(req): Json<IntradayReq>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let cost = 1500u32.min(st.gate_budget);
+    let _permit = st.gate.clone().acquire_many_owned(cost).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let data_dir = st.data_dir.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let strat = build_intraday_strategy(&req)?;
+        let store = DataStore::open(&data_dir, &strat.symbol)?;
+        let res = run_intraday(&store, &strat, req.date_from, req.date_to)?;
+        encode_tradesheet(&res.rows, &strat.symbol)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
+    Ok(resp)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -302,6 +499,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/backtest", post(run_backtest_ep))
         .route("/optimize", post(optimize_ep))
         .route("/jobs/:id", get(job_ep))
+        // ShellQuant intraday contract (Arrow IPC tradesheet, synchronous).
+        .route("/api/intraday/backtest", post(intraday_backtest_ep))
         .with_state(state);
 
     // Serve the built React UI (if present) so one process = UI + API. API

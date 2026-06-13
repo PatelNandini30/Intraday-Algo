@@ -15,7 +15,9 @@ pub mod strategy;
 
 pub use analytics::{analyze, patches, Analysis, Patch, PatchTrade, Summary, TradeAnalytics};
 pub use overlay::{compute_overlay, CombinedTrade, MidcapConfig, MidcapLeg, MidcapMode, Overlay};
-pub use engine::{run_backtest, run_backtest_aux, AuxStores, BacktestResult, ExitReason, TradeLegRow};
+pub use engine::{
+    run_backtest, run_backtest_aux, run_intraday, AuxStores, BacktestResult, ExitReason, TradeLegRow,
+};
 pub use strategy::{
     EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, Segment,
     StopBasis, StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,

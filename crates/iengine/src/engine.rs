@@ -557,6 +557,115 @@ pub fn run_backtest_aux(
     Ok(result)
 }
 
+/// Nearest expiry of the leg's type on/after `day` (intraday every-day mode).
+fn intraday_expiry(cal: &idata::ExpiryCalendar, day: NaiveDate, et: ExpiryType) -> Option<NaiveDate> {
+    match et {
+        ExpiryType::Weekly => cal.current_weekly(day),
+        ExpiryType::NextWeekly => cal.nth_weekly(day, 1),
+        ExpiryType::Monthly => cal.current_monthly(day),
+        ExpiryType::NextMonthly => cal.nth_monthly(day, 1),
+    }
+}
+
+/// Price one options leg for a single intraday day (entry & exit same day),
+/// including same-day re-entry after stop/target.
+fn price_intraday_leg(
+    store: &DataStore,
+    strat: &Strategy,
+    leg: &Leg,
+    leg_id: u32,
+    trade_id: u32,
+    expiry: NaiveDate,
+    day: NaiveDate,
+) -> Option<Vec<TradeLegRow>> {
+    let exit_bar = leg.exit.bar()?;
+    let mut entry_bar = leg.entry.bar()?;
+    if entry_bar >= exit_bar {
+        return None;
+    }
+    let max_re = leg.re_entry.map(|r| r.max).unwrap_or(0);
+    let fresh = leg.re_entry.map(|r| r.fresh).unwrap_or(true);
+    let mut forced: Option<i64> = None;
+    let mut used = 0u32;
+    let mut rows = Vec::new();
+    loop {
+        let row = price_one(
+            store, strat, leg, leg_id, trade_id, expiry, day, entry_bar, day, exit_bar,
+            if fresh { None } else { forced },
+        )?;
+        forced = Some(row.strike_x100);
+        let reason = row.exit_reason;
+        let ex_bar = row.exit_minute - idata::types::SESSION_START_MIN;
+        rows.push(row);
+        let is_stop = matches!(
+            reason,
+            ExitReason::StopLoss | ExitReason::Target | ExitReason::TrailingStop
+        );
+        if used < max_re && is_stop && ex_bar + 1 <= exit_bar {
+            entry_bar = ex_bar + 1;
+            used += 1;
+            continue;
+        }
+        break;
+    }
+    Some(rows)
+}
+
+/// Intraday every-day backtest: each trading day in `[from, to]` is one trade,
+/// entering at the leg entry time and squaring off at the exit time, on the
+/// nearest expiry of each leg's type. Options legs only (the intraday contract).
+pub fn run_intraday(
+    store: &DataStore,
+    strat: &Strategy,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> anyhow::Result<BacktestResult> {
+    anyhow::ensure!(!strat.legs.is_empty(), "strategy has no legs");
+    let cal = store.expiries();
+    let mut result = BacktestResult::default();
+    let mut trade_id = 0u32;
+
+    let days: Vec<NaiveDate> = store
+        .trading()
+        .days()
+        .iter()
+        .copied()
+        .filter(|d| *d >= from && *d <= to)
+        .collect();
+
+    for day in days {
+        trade_id += 1;
+        let mut rows = Vec::new();
+        let mut ok = true;
+        for (li, leg) in strat.legs.iter().enumerate() {
+            if leg.segment != Segment::Options {
+                continue; // intraday contract is options-only
+            }
+            let expiry = match intraday_expiry(cal, day, leg.expiry) {
+                Some(e) => e,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            match price_intraday_leg(store, strat, leg, li as u32 + 1, trade_id, expiry, day) {
+                Some(mut rs) => rows.append(&mut rs),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !rows.is_empty() {
+            result.rows.append(&mut rows);
+        } else {
+            trade_id -= 1;
+            result.skipped += 1;
+        }
+    }
+    Ok(result)
+}
+
 /// Walk from `strike` toward the ATM strike until a contract with a bar at this
 /// minute exists (zero-contracts/illiquid shift). Returns the tradeable strike
 /// and its entry close, or `None` if nothing tradeable up to ATM.
