@@ -100,9 +100,28 @@ pub struct ReEntry {
     pub fresh: bool,
 }
 
-/// One option leg.
+/// Leg instrument segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Segment {
+    Options,
+    /// Index futures (priced from the `{symbol}_FUT` continuous series).
+    Futures,
+    /// NIFTY Midcap 100 index position (priced from the `NIFTYMIDCAP100` series).
+    Midcap100,
+}
+impl Default for Segment {
+    fn default() -> Self {
+        Segment::Options
+    }
+}
+
+/// One leg. Options use strike/opt_type; Futures/Midcap100 are underlying legs
+/// (no strike) priced from a per-minute series, with optional monthly rollover
+/// cost when `ul_hypothetical` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Leg {
+    #[serde(default)]
+    pub segment: Segment,
     pub opt_type: OptType,
     pub side: PosSide,
     pub lots: u32,
@@ -114,6 +133,11 @@ pub struct Leg {
     pub stop: StopSpec,
     #[serde(default)]
     pub re_entry: Option<ReEntry>,
+    /// Underlying legs only: hypothetical (synthetic-future) with rollover cost.
+    #[serde(default)]
+    pub ul_hypothetical: bool,
+    #[serde(default)]
+    pub ul_cost: f64,
 }
 
 /// Basis for an overall (portfolio) stop level.

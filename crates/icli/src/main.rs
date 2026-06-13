@@ -228,7 +228,8 @@ fn main() -> anyhow::Result<()> {
             let text = std::fs::read_to_string(&strategy)?;
             let strat: iengine::Strategy = serde_json::from_str(&text)?;
             let store = idata::DataStore::open(std::path::Path::new(&data_dir), &strat.symbol)?;
-            let res = iengine::run_backtest(&store, &strat, from_d, to_d)?;
+            let aux = iengine::AuxStores::open(std::path::Path::new(&data_dir), &strat);
+            let res = iengine::run_backtest_aux(&store, &strat, from_d, to_d, &aux)?;
             let a = iengine::analyze(&res.rows);
             let s = &a.summary;
             println!(
@@ -306,11 +307,12 @@ fn main() -> anyhow::Result<()> {
             let text = std::fs::read_to_string(&spec)?;
             let ospec: ioptim::OptimSpec = serde_json::from_str(&text)?;
             let store = idata::DataStore::open(std::path::Path::new(&data_dir), &ospec.base.symbol)?;
+            let aux = iengine::AuxStores::open(std::path::Path::new(&data_dir), &ospec.base);
             let n_combos = ioptim::expand(&ospec).len();
             println!("optimizing {} combos for {}…", n_combos, ospec.base.symbol);
             let results = match &out {
-                Some(zip) => ioptim::run_to_zip(&store, &ospec, std::path::Path::new(zip))?,
-                None => ioptim::run(&store, &ospec),
+                Some(zip) => ioptim::run_to_zip(&store, &ospec, std::path::Path::new(zip), &aux)?,
+                None => ioptim::run(&store, &ospec, &aux),
             };
             println!("ranked {} combos (top 15):", results.len());
             println!("  {:<24} {:>7} {:>10} {:>8} {:>8} {:>8}", "combo", "trades", "pnl%", "maxDD%", "CAGR%", "CAR/MDD");

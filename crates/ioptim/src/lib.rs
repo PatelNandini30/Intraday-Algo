@@ -11,7 +11,7 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use iengine::{analyze, run_backtest, Strategy, StopBasis, StopLevel, Summary};
+use iengine::{analyze, run_backtest_aux, AuxStores, Strategy, StopBasis, StopLevel, Summary};
 use idata::DataStore;
 
 /// Default optimizer combo cap (mirrors EOD `OPTIMIZE_MAX_COMBOS`).
@@ -152,13 +152,13 @@ pub struct ComboResult {
 }
 
 /// Run the sweep in parallel; returns combos ranked by objective (desc).
-pub fn run(store: &DataStore, spec: &OptimSpec) -> Vec<ComboResult> {
+pub fn run(store: &DataStore, spec: &OptimSpec, aux: &AuxStores) -> Vec<ComboResult> {
     let combos = expand(spec);
     let mut results: Vec<ComboResult> = combos
         .par_iter()
         .filter_map(|c| {
             let strat = apply(&spec.base, c);
-            let res = run_backtest(store, &strat, spec.from, spec.to).ok()?;
+            let res = run_backtest_aux(store, &strat, spec.from, spec.to, aux).ok()?;
             let a = analyze(&res.rows);
             Some(ComboResult { label: c.label(), summary: a.summary })
         })
@@ -196,14 +196,14 @@ pub fn master_summary_csv(results: &[ComboResult]) -> String {
 }
 
 /// Run the sweep and write a ZIP with the master summary + per-combo XLSX.
-pub fn run_to_zip(store: &DataStore, spec: &OptimSpec, zip_path: &Path) -> anyhow::Result<Vec<ComboResult>> {
+pub fn run_to_zip(store: &DataStore, spec: &OptimSpec, zip_path: &Path, aux: &AuxStores) -> anyhow::Result<Vec<ComboResult>> {
     let combos = expand(spec);
     // Parallel: each combo yields (label, summary, xlsx bytes).
     let mut computed: Vec<(String, Summary, Vec<u8>)> = combos
         .par_iter()
         .filter_map(|c| {
             let strat = apply(&spec.base, c);
-            let res = run_backtest(store, &strat, spec.from, spec.to).ok()?;
+            let res = run_backtest_aux(store, &strat, spec.from, spec.to, aux).ok()?;
             let a = analyze(&res.rows);
             let bytes = ireport::workbook_bytes(&strat.symbol, &res.rows, &a).ok()?;
             Some((c.label(), a.summary, bytes))
@@ -248,6 +248,7 @@ mod tests {
             lot_size: 75,
             slippage_pct: 0.0,
             legs: vec![Leg {
+                segment: iengine::Segment::Options,
                 opt_type: OptType::Ce,
                 side: PosSide::Sell,
                 lots: 1,
@@ -257,6 +258,8 @@ mod tests {
                 exit: TimingSpec { days_before_expiry: 0, minute_of_day: 915 },
                 stop: StopSpec::default(),
                 re_entry: None,
+                ul_hypothetical: false,
+                ul_cost: 0.0,
             }],
             overall: None,
             filter: None,

@@ -15,9 +15,39 @@ use idata::types::{OptType, PosSide, BARS_PER_DAY};
 use idata::DataStore;
 
 use crate::strategy::{
-    ExpiryType, Leg, OverallBasis, OverallStop, StopBasis, StopLevel, StopSpec, StrikeMode,
+    ExpiryType, Leg, OverallBasis, OverallStop, Segment, StopBasis, StopLevel, StopSpec, StrikeMode,
     Strategy, TrailSpec,
 };
+
+/// Auxiliary data stores for underlying legs (futures, Midcap-100).
+#[derive(Default)]
+pub struct AuxStores {
+    pub futures: Option<DataStore>,
+    pub midcap100: Option<DataStore>,
+}
+
+impl AuxStores {
+    pub fn none() -> Self {
+        Self::default()
+    }
+    /// Open the aux stores a strategy needs (futures `{symbol}_FUT`, Midcap-100).
+    pub fn open(data_dir: &std::path::Path, strat: &Strategy) -> Self {
+        let needs_fut = strat.legs.iter().any(|l| l.segment == Segment::Futures);
+        let needs_mc = strat.legs.iter().any(|l| l.segment == Segment::Midcap100);
+        AuxStores {
+            futures: if needs_fut {
+                DataStore::open(data_dir, &format!("{}_FUT", strat.symbol)).ok()
+            } else {
+                None
+            },
+            midcap100: if needs_mc {
+                DataStore::open(data_dir, "NIFTYMIDCAP100").ok()
+            } else {
+                None
+            },
+        }
+    }
+}
 
 /// Why a trade leg exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,12 +453,23 @@ fn leg_traded_expiry(
     }
 }
 
-/// Run a backtest over `[from, to]`.
+/// Run a backtest over `[from, to]` (options-only; no aux stores).
 pub fn run_backtest(
     store: &DataStore,
     strat: &Strategy,
     from: NaiveDate,
     to: NaiveDate,
+) -> anyhow::Result<BacktestResult> {
+    run_backtest_aux(store, strat, from, to, &AuxStores::none())
+}
+
+/// Run a backtest with auxiliary stores for futures / Midcap-100 legs.
+pub fn run_backtest_aux(
+    store: &DataStore,
+    strat: &Strategy,
+    from: NaiveDate,
+    to: NaiveDate,
+    aux: &AuxStores,
 ) -> anyhow::Result<BacktestResult> {
     anyhow::ensure!(!strat.legs.is_empty(), "strategy has no legs");
     let trading = store.trading();
@@ -474,7 +515,21 @@ pub fn run_backtest(
                 let mut rows = Vec::with_capacity(strat.legs.len());
                 let mut ok = true;
                 for (li, leg) in strat.legs.iter().enumerate() {
-                    match price_leg(store, strat, leg, li as u32 + 1, trade_id, cycle) {
+                    let id = li as u32 + 1;
+                    let priced = match leg.segment {
+                        Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle),
+                        Segment::Futures => aux
+                            .futures
+                            .as_ref()
+                            .and_then(|fs| price_underlying_leg(store, fs, strat, leg, id, trade_id, cycle))
+                            .map(|r| vec![r]),
+                        Segment::Midcap100 => aux
+                            .midcap100
+                            .as_ref()
+                            .and_then(|ms| price_underlying_leg(store, ms, strat, leg, id, trade_id, cycle))
+                            .map(|r| vec![r]),
+                    };
+                    match priced {
                         Some(mut rs) => rows.append(&mut rs),
                         None => {
                             ok = false;
@@ -706,6 +761,108 @@ fn compute_mae_mfe(
     (mae * 100.0, mfe * 100.0)
 }
 
+/// MAE/MFE for an underlying leg over its series window (÷ entry price).
+fn underlying_mae_mfe(
+    series: &DataStore,
+    side: PosSide,
+    entry_x100: i64,
+    entry_day: NaiveDate,
+    entry_bar: u16,
+    exit_day: NaiveDate,
+    exit_bar: u16,
+) -> (f64, f64) {
+    let (mut mh, mut ml) = (i64::MIN, i64::MAX);
+    let days = series.trading().days();
+    if let (Ok(i0), Ok(i1)) = (days.binary_search(&entry_day), days.binary_search(&exit_day)) {
+        for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+            let snap = match series.day(*day) {
+                Some(s) => s,
+                None => continue,
+            };
+            let start = if di == i0 { entry_bar + 1 } else { 0 };
+            let end = if di == i1 { exit_bar } else { BARS_PER_DAY - 1 };
+            for bar in start..=end {
+                if let Some(s) = snap.spot_bar(bar) {
+                    mh = mh.max(s[1] as i64);
+                    ml = ml.min(s[2] as i64);
+                }
+            }
+        }
+    }
+    if mh == i64::MIN {
+        mh = entry_x100;
+        ml = entry_x100;
+    }
+    let e = entry_x100 as f64;
+    if e == 0.0 {
+        return (0.0, 0.0);
+    }
+    match side {
+        PosSide::Sell => ((e - mh as f64) / e * 100.0, (e - ml as f64) / e * 100.0),
+        PosSide::Buy => ((ml as f64 - e) / e * 100.0, (mh as f64 - e) / e * 100.0),
+    }
+}
+
+/// Price a futures / Midcap-100 underlying leg from a per-minute series store.
+fn price_underlying_leg(
+    main: &DataStore,
+    series: &DataStore,
+    strat: &Strategy,
+    leg: &Leg,
+    leg_id: u32,
+    trade_id: u32,
+    cycle: NaiveDate,
+) -> Option<TradeLegRow> {
+    let expiry = leg_traded_expiry(main.expiries(), cycle, leg.expiry)?;
+    let entry_day = main.trading().trading_day_before(expiry, leg.entry.days_before_expiry)?;
+    let exit_day = main.trading().trading_day_before(expiry, leg.exit.days_before_expiry)?;
+    if exit_day < entry_day {
+        return None;
+    }
+    let entry_bar = leg.entry.bar()?;
+    let exit_bar = leg.exit.bar()?;
+    let raw_entry = series.day(entry_day)?.spot_bar(entry_bar)?[3] as i64;
+    let raw_exit = series.day(exit_day)?.spot_bar(exit_bar)?[3] as i64;
+    let entry_px = apply_slippage(raw_entry, leg.side, true, strat.slippage_pct);
+    let exit_px = apply_slippage(raw_exit, leg.side, false, strat.slippage_pct);
+    let mut net = match leg.side {
+        PosSide::Sell => entry_px - exit_px,
+        PosSide::Buy => exit_px - entry_px,
+    };
+    if leg.ul_hypothetical {
+        let csign = if leg.side == PosSide::Sell { 1.0 } else { -1.0 };
+        let days = (exit_day - entry_day).num_days() as f64;
+        let roll = leg.ul_cost / 100.0 * days / 30.0;
+        net += (csign * roll * entry_px as f64).round() as i64;
+    }
+    let (mae_pct, mfe_pct) =
+        underlying_mae_mfe(series, leg.side, entry_px, entry_day, entry_bar, exit_day, exit_bar);
+
+    Some(TradeLegRow {
+        trade_id,
+        leg_id,
+        entry_date: entry_day,
+        exit_date: exit_day,
+        expiry,
+        opt: OptType::Ce, // placeholder; bull/bear pairing matches FUT BUY/SELL
+        side: leg.side,
+        strike_x100: 0,
+        qty: leg.lots as i64 * strat.lot_size,
+        entry_minute: idata::types::SESSION_START_MIN + entry_bar,
+        exit_minute: idata::types::SESSION_START_MIN + exit_bar,
+        entry_spot_x100: entry_px, // %P&L = net / entry price
+        exit_spot_x100: exit_px,
+        raw_entry_x100: raw_entry,
+        raw_exit_x100: raw_exit,
+        entry_x100: entry_px,
+        exit_x100: exit_px,
+        net_pnl_x100: net,
+        mae_pct,
+        mfe_pct,
+        exit_reason: ExitReason::Time,
+    })
+}
+
 struct LegCtx {
     leg_id: u32,
     exp_days: i32,
@@ -921,6 +1078,7 @@ mod tests {
 
     fn leg_atm_sell_ce(stop: StopSpec) -> Leg {
         Leg {
+            segment: Segment::Options,
             opt_type: OptType::Ce,
             side: PosSide::Sell,
             lots: 1,
@@ -930,6 +1088,8 @@ mod tests {
             exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 },
             stop,
             re_entry: None,
+            ul_hypothetical: false,
+            ul_cost: 0.0,
         }
     }
 
@@ -1066,12 +1226,14 @@ mod tests {
         let store = DataStore::open(&root, "NIFTY").unwrap();
 
         let leg = Leg {
+            segment: Segment::Options,
             opt_type: OptType::Ce, side: PosSide::Sell, lots: 1, expiry: ExpiryType::Weekly,
             strike: StrikeMode::Atm,
             entry: TimingSpec { days_before_expiry: 0, minute_of_day: 9 * 60 + 16 }, // bar 1
             exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 }, // bar 360
             stop: StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None },
             re_entry: Some(ReEntry { max: 1, fresh: true }),
+            ul_hypothetical: false, ul_cost: 0.0,
         };
         let res = run_backtest(&store, &strat(leg), d(2025, 1, 1), d(2025, 1, 31)).unwrap();
         assert_eq!(res.rows.len(), 2); // original + 1 re-entry

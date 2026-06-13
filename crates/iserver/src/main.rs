@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 
 use idata::DataStore;
-use iengine::{analyze, run_backtest, Strategy};
+use iengine::{analyze, run_backtest_aux, AuxStores, Strategy};
 use ioptim::OptimSpec;
 
 #[global_allocator]
@@ -108,7 +108,8 @@ async fn run_backtest_ep(
     let data_dir = st.data_dir.clone();
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let store = DataStore::open(&data_dir, &req.strategy.symbol)?;
-        let res = run_backtest(&store, &req.strategy, req.from, req.to)?;
+        let aux = AuxStores::open(&data_dir, &req.strategy);
+        let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
         let a = analyze(&res.rows);
         let mut json = analysis_json(&a, res.skipped);
         // Optional NIFTY+Midcap overlay.
@@ -215,7 +216,8 @@ async fn optimize_ep(
         let spec = req.spec;
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
             let store = DataStore::open(&data_dir, &spec.base.symbol)?;
-            let results = ioptim::run(&store, &spec);
+            let aux = AuxStores::open(&data_dir, &spec.base);
+            let results = ioptim::run(&store, &spec, &aux);
             let rows: Vec<Value> = results
                 .iter()
                 .map(|r| {
