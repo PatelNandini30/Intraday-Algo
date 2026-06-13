@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Plus, Trash2, Play, Sun, Moon, Clock } from "lucide-react";
+import { Plus, Trash2, Play, Sun, Moon, Clock, Download } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
 } from "recharts";
@@ -179,6 +179,7 @@ export default function App() {
   const [combos, setCombos] = useState(null);
   const [optBusy, setOptBusy] = useState(false);
   const [optStatus, setOptStatus] = useState("");
+  const [tab, setTab] = useState("trades"); // trades | combined | optimizer
   const [light, setLight] = useState(() => localStorage.getItem("ia-theme") === "light");
 
   useEffect(() => {
@@ -200,9 +201,22 @@ export default function App() {
       const r = await fetch("/backtest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const data = await r.json();
-      setRes(data); setOverlay(data.overlay || null);
+      setRes(data); setOverlay(data.overlay || null); setTab("trades");
     } catch (e) { setErr(String(e.message || e)); }
     setBusy(false);
+  }
+
+  async function exportXlsx() {
+    try {
+      const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
+      const r = await fetch("/backtest/xlsx", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (!r.ok) throw new Error(await r.text());
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = `${s.symbol}-backtest.xlsx`; a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) { setErr(String(e.message || e)); }
   }
 
   async function runOptimize() {
@@ -222,7 +236,7 @@ export default function App() {
         await sleep(1000);
         const j = await (await fetch("/jobs/" + job_id)).json();
         setOptStatus(j.status);
-        if (j.status === "done") { setCombos(j.result.combos); break; }
+        if (j.status === "done") { setCombos(j.result.combos); setTab("optimizer"); break; }
         if (j.status === "failed") throw new Error(j.error || "job failed");
       }
     } catch (e) { setErr(String(e.message || e)); }
@@ -260,9 +274,9 @@ export default function App() {
             </div>
             <div className="row" style={{ marginTop: 12 }}>
               <div className="fld"><span className="field-label">Entry: days before expiry</span><input type="number" value={s.entryDte} onChange={(e) => u({ entryDte: e.target.value })} /></div>
-              <div className="fld"><span className="field-label"><Clock size={11} /> Entry Time</span><input type="time" value={s.entryTime} onChange={(e) => u({ entryTime: e.target.value })} /></div>
+              <div className="fld"><span className="field-label"><Clock size={11} /> Entry Time (entry day)</span><input type="time" value={s.entryTime} onChange={(e) => u({ entryTime: e.target.value })} /></div>
               <div className="fld"><span className="field-label">Exit: days before expiry</span><input type="number" value={s.exitDte} onChange={(e) => u({ exitDte: e.target.value })} /></div>
-              <div className="fld"><span className="field-label"><Clock size={11} /> Square-off Time</span><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></div>
+              <div className="fld"><span className="field-label"><Clock size={11} /> Square-off Time (exit day)</span><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></div>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
               <div className="fld"><span className="field-label">Trade on</span>
@@ -335,32 +349,17 @@ export default function App() {
         {err && <span className="err">{err}</span>}
       </div>
 
-      {combos && (
+      {(sm || combos) && (
         <div className="results">
-          <div className="chart-panel">
-            <h4>Optimizer — {combos.length} combos (ranked by {s.optObjective})</h4>
-            <div className="tbl-wrap">
-              <table>
-                <thead><tr><th>#</th><th>Combo</th><th>Trades</th><th>Total P&L %</th><th>Max DD %</th><th>CAGR %</th><th>CAR/MDD</th></tr></thead>
-                <tbody>
-                  {combos.map((c, i) => (
-                    <tr key={i}>
-                      <td>{i + 1}</td><td>{c.combo}</td><td>{c.trades}</td>
-                      <td className={cls(c.total_pnl_pct)}>{num(c.total_pnl_pct)}%</td>
-                      <td className="neg">{num(c.max_dd_pct)}%</td>
-                      <td className={cls(c.cagr)}>{num(c.cagr)}%</td>
-                      <td>{num(c.car_mdd)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <div className="results-head">
+            <div className="rtabs">
+              {sm && <button className={tab === "trades" ? "on" : ""} onClick={() => setTab("trades")}>Tradesheet</button>}
+              {overlay && <button className={tab === "combined" ? "on" : ""} onClick={() => setTab("combined")}>Combined · Midcap</button>}
+              {combos && <button className={tab === "optimizer" ? "on" : ""} onClick={() => setTab("optimizer")}>Optimizer · {combos.length}</button>}
             </div>
+            {sm && tab !== "optimizer" && <button className="add" onClick={exportXlsx}><Download size={14} /> Export Excel</button>}
           </div>
-        </div>
-      )}
-
-      {sm && (
-        <div className="results">
+          {sm && tab !== "optimizer" && (<>
           <div className="kpis">
             <Tile k="Total P&L" v={"₹" + num(sm.total_pnl_rupees)} c={cls(sm.total_pnl_rupees)} />
             <Tile k="NAV %" v={num(sm.total_pnl_pct) + "%"} c={cls(sm.total_pnl_pct)} />
@@ -394,25 +393,33 @@ export default function App() {
             </ResponsiveContainer>
           </div>
 
-          {overlay && (
-            <div className="chart-panel overlay-box">
-              <h4>NIFTY + Midcap Combined Overlay — {num(overlay.combined_total_pct)}% (maxDD {num(overlay.combined_max_dd_pct)}%, liveDD {num(overlay.combined_live_dd_max)}%)</h4>
-              <div className="tbl-wrap">
-                <table><thead><tr><th>Entry</th><th>NIFTY %</th><th>Midcap %</th><th>Combined %</th><th>Comb Cum</th><th>Comb Live DD</th></tr></thead>
-                  <tbody>{overlay.trades.map((c, i) => (
-                    <tr key={i}><td>{c.entry}</td><td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td><td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td><td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td><td>{num(c.combined_cumulative)}</td><td className="neg">{num(c.combined_live_dd)}%</td></tr>
-                  ))}</tbody></table>
-              </div>
-            </div>
-          )}
+          </>)}
 
           <div className="tbl-wrap">
-            <table>
-              <thead><tr><th>Entry</th><th>Exit</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
-              <tbody>{res.trades.map((t) => (
-                <tr key={t.trade_id}><td>{t.entry}</td><td>{t.exit}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
-              ))}</tbody>
-            </table>
+            {tab === "trades" && (
+              <table>
+                <thead><tr><th>Entry</th><th>Exit</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
+                <tbody>{res.trades.map((t) => (
+                  <tr key={t.trade_id}><td>{t.entry}</td><td>{t.exit}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
+                ))}</tbody>
+              </table>
+            )}
+            {tab === "combined" && overlay && (
+              <table>
+                <thead><tr><th>Entry</th><th>NIFTY %</th><th>Midcap %</th><th>Combined %</th><th>Comb Cum</th><th>Comb Live DD</th></tr></thead>
+                <tbody>{overlay.trades.map((c, i) => (
+                  <tr key={i}><td>{c.entry}</td><td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td><td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td><td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td><td>{num(c.combined_cumulative)}</td><td className="neg">{num(c.combined_live_dd)}%</td></tr>
+                ))}</tbody>
+              </table>
+            )}
+            {tab === "optimizer" && combos && (
+              <table>
+                <thead><tr><th>#</th><th>Combo</th><th>Trades</th><th>Total P&L %</th><th>Max DD %</th><th>CAGR %</th><th>CAR/MDD</th></tr></thead>
+                <tbody>{combos.map((c, i) => (
+                  <tr key={i}><td>{i + 1}</td><td>{c.combo}</td><td>{c.trades}</td><td className={cls(c.total_pnl_pct)}>{num(c.total_pnl_pct)}%</td><td className="neg">{num(c.max_dd_pct)}%</td><td className={cls(c.cagr)}>{num(c.cagr)}%</td><td>{num(c.car_mdd)}</td></tr>
+                ))}</tbody>
+              </table>
+            )}
           </div>
         </div>
       )}

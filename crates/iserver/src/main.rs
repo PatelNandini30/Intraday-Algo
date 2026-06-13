@@ -161,6 +161,32 @@ async fn run_backtest_ep(
     Ok(Json(out))
 }
 
+async fn export_xlsx_ep(
+    State(st): State<AppState>,
+    Json(req): Json<BacktestReq>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let cost = 1500u32.min(st.gate_budget);
+    let _permit = st.gate.clone().acquire_many_owned(cost).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let data_dir = st.data_dir.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let store = DataStore::open(&data_dir, &req.strategy.symbol)?;
+        let aux = AuxStores::open(&data_dir, &req.strategy);
+        let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
+        let a = analyze(&res.rows);
+        ireport::workbook_bytes(&req.strategy.symbol, &res.rows, &a)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert("content-type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".parse().unwrap());
+    h.insert("content-disposition", "attachment; filename=\"intraday-backtest.xlsx\"".parse().unwrap());
+    Ok(resp)
+}
+
 fn analysis_json(a: &iengine::Analysis, skipped: u32) -> Value {
     let s = &a.summary;
     let trades: Vec<Value> = a
@@ -497,6 +523,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/health", get(health))
         .route("/health/mem", get(health_mem))
         .route("/backtest", post(run_backtest_ep))
+        .route("/backtest/xlsx", post(export_xlsx_ep))
         .route("/optimize", post(optimize_ep))
         .route("/jobs/:id", get(job_ep))
         // ShellQuant intraday contract (Arrow IPC tradesheet, synchronous).

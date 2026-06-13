@@ -111,6 +111,10 @@ select { cursor:pointer; }
 
 /* results */
 .results { padding:8px 26px 40px; }
+.results-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+.rtabs { display:inline-flex; gap:4px; background:var(--bg2); border:1px solid var(--line); border-radius:12px; padding:4px; }
+.rtabs button { border:0; background:transparent; color:var(--muted); border-radius:9px; padding:8px 16px; cursor:pointer; font-weight:700; font-size:13px; }
+.rtabs button.on { color:#fff; background:var(--grad); box-shadow:0 3px 12px var(--glow); }
 .kpis { display:grid; grid-template-columns:repeat(6,1fr); gap:12px; margin-bottom:16px; }
 @media (max-width:900px){ .kpis { grid-template-columns:repeat(2,1fr); } }
 .stat-tile { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:13px 16px; position:relative; overflow:hidden; }
