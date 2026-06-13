@@ -87,7 +87,7 @@ fn write_trade_sheet(
         last_trade = Some(row.trade_id);
 
         let mut c = 0u16;
-        let mut num = |ws: &mut rust_xlsxwriter::Worksheet, col: &mut u16, v: f64, f: &Format| -> Result<()> {
+        let num = |ws: &mut rust_xlsxwriter::Worksheet, col: &mut u16, v: f64, f: &Format| -> Result<()> {
             ws.write_number_with_format(r, *col, v, f)?;
             *col += 1;
             Ok(())

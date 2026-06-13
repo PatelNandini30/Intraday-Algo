@@ -1165,12 +1165,15 @@ name = "ioptim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "idata",
  "iengine",
+ "ireport",
  "rayon",
  "serde",
  "serde_json",
  "tracing",
+ "zip",
 ]
 
 [[package]]

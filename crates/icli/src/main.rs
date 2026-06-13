@@ -87,6 +87,9 @@ enum Cmd {
         from: String,
         #[arg(long, default_value = DEFAULT_TO)]
         to: String,
+        /// Optional path to write an .xlsx workbook (Trade Sheet + Summary).
+        #[arg(long)]
+        xlsx: Option<String>,
     },
     /// Run a parameter-sweep optimization from a spec JSON file.
     Optimize {
@@ -94,6 +97,9 @@ enum Cmd {
         spec: String,
         #[arg(long, default_value = DEFAULT_DATA_DIR)]
         data_dir: String,
+        /// Optional ZIP output (master summary + per-combo XLSX).
+        #[arg(long)]
+        out: Option<String>,
     },
 }
 
@@ -163,6 +169,7 @@ fn main() -> anyhow::Result<()> {
             data_dir,
             from,
             to,
+            xlsx,
         } => {
             let from_d = idata::dates::parse_iso(&from)
                 .ok_or_else(|| anyhow::anyhow!("bad --from: {from}"))?;
@@ -190,8 +197,35 @@ fn main() -> anyhow::Result<()> {
                     t.entry_date, t.exit_date, t.pnl_pct, t.cumulative, t.dd_pct, t.final_mae, t.live_dd
                 );
             }
+            if let Some(path) = xlsx {
+                ireport::write_workbook(std::path::Path::new(&path), &strat.symbol, &res.rows, &a)?;
+                println!("wrote workbook: {path}");
+            }
             Ok(())
         }
-        Cmd::Optimize { .. } => anyhow::bail!("optimize not yet implemented — Phase 6"),
+        Cmd::Optimize { spec, data_dir, out } => {
+            let text = std::fs::read_to_string(&spec)?;
+            let ospec: ioptim::OptimSpec = serde_json::from_str(&text)?;
+            let store = idata::DataStore::open(std::path::Path::new(&data_dir), &ospec.base.symbol)?;
+            let n_combos = ioptim::expand(&ospec).len();
+            println!("optimizing {} combos for {}…", n_combos, ospec.base.symbol);
+            let results = match &out {
+                Some(zip) => ioptim::run_to_zip(&store, &ospec, std::path::Path::new(zip))?,
+                None => ioptim::run(&store, &ospec),
+            };
+            println!("ranked {} combos (top 15):", results.len());
+            println!("  {:<24} {:>7} {:>10} {:>8} {:>8} {:>8}", "combo", "trades", "pnl%", "maxDD%", "CAGR%", "CAR/MDD");
+            for r in results.iter().take(15) {
+                let s = &r.summary;
+                println!(
+                    "  {:<24} {:>7} {:>+9.2}% {:>+7.2}% {:>+7.2}% {:>8.2}",
+                    r.label, s.num_trades, s.total_pnl_pct, s.max_dd_pct, s.cagr, s.car_mdd
+                );
+            }
+            if let Some(zip) = out {
+                println!("wrote ZIP: {zip}");
+            }
+            Ok(())
+        }
     }
 }
