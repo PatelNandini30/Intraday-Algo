@@ -9,7 +9,7 @@ use anyhow::Result;
 use rust_xlsxwriter::{Format, Workbook};
 
 use iengine::analytics::TradeAnalytics;
-use iengine::{Analysis, ExitReason, TradeLegRow};
+use iengine::{Analysis, ExitReason, Overlay, TradeLegRow};
 
 const TRADE_HEADERS: &[&str] = &[
     "Trade", "Leg", "Index", "Entry Date", "Exit Date", "Expiry", "Entry Spot", "Exit Spot",
@@ -52,6 +52,64 @@ pub fn write_workbook(
     write_summary_sheet(&mut wb, symbol, analysis)?;
     write_patch_sheet(&mut wb, analysis)?;
     wb.save(path)?;
+    Ok(())
+}
+
+/// Write the workbook including a Combined (Midcap overlay) sheet.
+pub fn write_workbook_overlay(
+    path: &std::path::Path,
+    symbol: &str,
+    rows: &[TradeLegRow],
+    analysis: &Analysis,
+    overlay: &Overlay,
+) -> Result<()> {
+    let mut wb = Workbook::new();
+    write_trade_sheet(&mut wb, symbol, rows, analysis)?;
+    write_summary_sheet(&mut wb, symbol, analysis)?;
+    write_patch_sheet(&mut wb, analysis)?;
+    write_combined_sheet(&mut wb, overlay)?;
+    wb.save(path)?;
+    Ok(())
+}
+
+/// Combined (Midcap overlay) sheet — Midcap + Combined columns per trade.
+fn write_combined_sheet(wb: &mut Workbook, overlay: &Overlay) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Combined (Midcap)")?;
+    let hdr = Format::new().set_bold();
+    let pct = Format::new().set_num_format("0.00");
+    let money = Format::new().set_num_format("#,##0.00");
+    let cols = [
+        "Trade", "Entry", "Exit", "NIFTY % P&L", "Midcap Entry Spot", "Midcap Exit Spot",
+        "Midcap No Of Days", "Midcap Rollover %", "Midcap Leg P&L %", "Midcap MAE", "Midcap MFE",
+        "Combined Net P&L %", "Combined Final MAE", "Combined Cumulative", "Combined Peak",
+        "Combined % DD", "Combined Lowest NAV", "Combined Live DD %",
+    ];
+    for (c, h) in cols.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, *h, &hdr)?;
+    }
+    let mut r = 1u32;
+    for t in &overlay.trades {
+        ws.write_number(r, 0, t.trade_id as f64)?;
+        ws.write_string(r, 1, &t.entry_date.to_string())?;
+        ws.write_string(r, 2, &t.exit_date.to_string())?;
+        ws.write_number_with_format(r, 3, t.nifty_pnl_pct, &pct)?;
+        ws.write_number_with_format(r, 4, t.midcap_entry_spot, &money)?;
+        ws.write_number_with_format(r, 5, t.midcap_exit_spot, &money)?;
+        ws.write_number(r, 6, t.midcap_no_of_days as f64)?;
+        ws.write_number_with_format(r, 7, t.midcap_rollover_pct, &pct)?;
+        ws.write_number_with_format(r, 8, t.midcap_leg_pnl_pct, &pct)?;
+        ws.write_number_with_format(r, 9, t.midcap_mae, &pct)?;
+        ws.write_number_with_format(r, 10, t.midcap_mfe, &pct)?;
+        ws.write_number_with_format(r, 11, t.combined_net_pct, &pct)?;
+        ws.write_number_with_format(r, 12, t.combined_final_mae, &pct)?;
+        ws.write_number_with_format(r, 13, t.combined_cumulative, &money)?;
+        ws.write_number_with_format(r, 14, t.combined_peak, &money)?;
+        ws.write_number_with_format(r, 15, t.combined_dd_pct, &pct)?;
+        ws.write_number_with_format(r, 16, t.combined_lowest_nav, &money)?;
+        ws.write_number_with_format(r, 17, t.combined_live_dd, &pct)?;
+        r += 1;
+    }
     Ok(())
 }
 

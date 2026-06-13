@@ -217,11 +217,8 @@ fn main() -> anyhow::Result<()> {
                     t.entry_date, t.exit_date, t.pnl_pct, t.cumulative, t.dd_pct, t.final_mae, t.live_dd
                 );
             }
-            if let Some(path) = xlsx {
-                ireport::write_workbook(std::path::Path::new(&path), &strat.symbol, &res.rows, &a)?;
-                println!("wrote workbook: {path}");
-            }
-            if midcap_overlay {
+            // Compute the Midcap overlay first (so the workbook can include it).
+            let overlay = if midcap_overlay {
                 use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
                 let mode = if midcap_mode.eq_ignore_ascii_case("hypothetical") {
                     MidcapMode::Hypothetical
@@ -238,7 +235,24 @@ fn main() -> anyhow::Result<()> {
                     symbol: midcap_symbol.clone(),
                     legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: midcap_cost }],
                 };
-                let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
+                Some((iengine::compute_overlay(&a, &res.rows, &mstore, &cfg), mode, pos))
+            } else {
+                None
+            };
+
+            if let Some(path) = xlsx {
+                match &overlay {
+                    Some((ov, _, _)) => ireport::write_workbook_overlay(
+                        std::path::Path::new(&path), &strat.symbol, &res.rows, &a, ov,
+                    )?,
+                    None => ireport::write_workbook(
+                        std::path::Path::new(&path), &strat.symbol, &res.rows, &a,
+                    )?,
+                }
+                println!("wrote workbook: {path}");
+            }
+
+            if let Some((ov, mode, pos)) = &overlay {
                 println!();
                 println!(
                     "=== NIFTY+{} overlay ({:?} {:?}) ===",
