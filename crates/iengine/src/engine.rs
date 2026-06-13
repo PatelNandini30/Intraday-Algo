@@ -10,6 +10,7 @@ use chrono::NaiveDate;
 
 use idata::calendar::ExpiryKind;
 use idata::dates::to_days;
+use idata::snapshot::SnapshotReader;
 use idata::types::{OptType, PosSide, BARS_PER_DAY};
 use idata::DataStore;
 
@@ -47,6 +48,9 @@ pub struct TradeLegRow {
     pub exit_x100: i64,
     /// Per-unit P&L in price-points (`*100`). Rupee P&L = this/100 * qty.
     pub net_pnl_x100: i64,
+    /// Max adverse / favorable excursion, percent of entry spot (EOD convention).
+    pub mae_pct: f64,
+    pub mfe_pct: f64,
     pub exit_reason: ExitReason,
 }
 
@@ -93,8 +97,14 @@ fn nearest_idx(strikes: &[i64], v: i64) -> Option<usize> {
     }
 }
 
-/// Resolve a leg's strike off the real ladder for an expiry.
-fn resolve_strike(strikes: &[i64], spot_x100: i64, opt: OptType, mode: StrikeMode) -> Option<i64> {
+/// Resolve ATM-relative strike modes off the ladder. Returns `None` for the
+/// premium-based modes (handled by [`resolve_strike`]).
+fn resolve_offset_strike(
+    strikes: &[i64],
+    spot_x100: i64,
+    opt: OptType,
+    mode: StrikeMode,
+) -> Option<i64> {
     let atm = nearest_idx(strikes, spot_x100)?;
     let idx: Option<usize> = match mode {
         StrikeMode::Atm => Some(atm),
@@ -110,8 +120,103 @@ fn resolve_strike(strikes: &[i64], spot_x100: i64, opt: OptType, mode: StrikeMod
             let target = (spot_x100 as f64 * (1.0 + dir as f64 * pct / 100.0)).round() as i64;
             return nearest_idx(strikes, target).map(|i| strikes[i]);
         }
+        _ => return None,
     };
     idx.and_then(|i| strikes.get(i).copied())
+}
+
+/// Pick the strike whose premium is closest to `target_x100`, EOD tie-breaks:
+/// nearest to ATM, then CE prefers higher / PE prefers lower strike.
+fn pick_by_premium(
+    chain: &[(i64, i64)],
+    target_x100: i64,
+    atm_strike: i64,
+    opt: OptType,
+) -> Option<i64> {
+    chain
+        .iter()
+        .min_by(|a, b| {
+            (a.1 - target_x100)
+                .abs()
+                .cmp(&(b.1 - target_x100).abs())
+                .then((a.0 - atm_strike).abs().cmp(&(b.0 - atm_strike).abs()))
+                .then(match opt {
+                    OptType::Ce => b.0.cmp(&a.0), // prefer higher strike
+                    OptType::Pe => a.0.cmp(&b.0), // prefer lower strike
+                })
+        })
+        .map(|x| x.0)
+}
+
+/// Resolve a leg's strike, including premium-based modes (which read the chain
+/// at the entry minute from the snapshot).
+fn resolve_strike(
+    snap: &SnapshotReader,
+    exp_days: i32,
+    bar: u16,
+    spot_x100: i64,
+    opt: OptType,
+    mode: StrikeMode,
+) -> Option<i64> {
+    let strikes = snap.strikes_for(exp_days);
+    if strikes.is_empty() {
+        return None;
+    }
+    // Offset modes first.
+    if let Some(s) = resolve_offset_strike(strikes, spot_x100, opt, mode) {
+        return Some(s);
+    }
+    let atm_strike = strikes[nearest_idx(strikes, spot_x100)?];
+
+    // Premium of every strike for this option at the entry minute.
+    let chain: Vec<(i64, i64)> = strikes
+        .iter()
+        .filter_map(|s| snap.contract_bar(exp_days, *s, opt, bar).map(|b| (*s, b.close as i64)))
+        .collect();
+    if chain.is_empty() {
+        return None;
+    }
+
+    // ATM straddle premium (for straddle-based modes).
+    let straddle = || -> Option<i64> {
+        let ce = snap.contract_bar(exp_days, atm_strike, OptType::Ce, bar)?.close as i64;
+        let pe = snap.contract_bar(exp_days, atm_strike, OptType::Pe, bar)?.close as i64;
+        Some(ce + pe)
+    };
+
+    match mode {
+        StrikeMode::ClosestPremium(t) => {
+            pick_by_premium(&chain, (t * 100.0).round() as i64, atm_strike, opt)
+        }
+        StrikeMode::PremiumGte(t) => {
+            let tx = (t * 100.0).round() as i64;
+            let f: Vec<(i64, i64)> = chain.iter().copied().filter(|(_, p)| *p >= tx).collect();
+            pick_by_premium(&f, tx, atm_strike, opt)
+        }
+        StrikeMode::PremiumLte(t) => {
+            let tx = (t * 100.0).round() as i64;
+            let f: Vec<(i64, i64)> = chain.iter().copied().filter(|(_, p)| *p <= tx).collect();
+            pick_by_premium(&f, tx, atm_strike, opt)
+        }
+        StrikeMode::PremiumRange { lower, upper } => {
+            let (lo, hi) = ((lower * 100.0).round() as i64, (upper * 100.0).round() as i64);
+            let f: Vec<(i64, i64)> =
+                chain.iter().copied().filter(|(_, p)| *p >= lo && *p <= hi).collect();
+            pick_by_premium(&f, hi, atm_strike, opt) // closest to upper
+        }
+        StrikeMode::StraddleWidth { mult, dir } => {
+            let s = straddle()?;
+            let shift = (mult * s as f64 * dir as f64).round() as i64;
+            let target = atm_strike + shift;
+            nearest_idx(strikes, target).map(|i| strikes[i])
+        }
+        StrikeMode::AtmStraddlePremPct(pct) => {
+            let s = straddle()?;
+            let target = (pct / 100.0 * s as f64).round() as i64;
+            pick_by_premium(&chain, target, atm_strike, opt)
+        }
+        _ => None,
+    }
 }
 
 /// A premium amount (`*100`) for a basis and a pct/points spec.
@@ -143,6 +248,9 @@ struct ExitOutcome {
     bar: u16,
     raw_px_x100: i64,
     reason: ExitReason,
+    /// Max High / min Low of the option over the holding window (`*100`).
+    max_high: i64,
+    min_low: i64,
 }
 
 /// Scan the holding window for a stop/target/trail hit; otherwise the scheduled
@@ -166,6 +274,8 @@ fn scan_exit(
     let sl = stop.sl.map(|l| sl_price(basis_x100, side, l));
     let tgt = stop.target.map(|l| target_price(basis_x100, side, l));
     let mut best: Option<i64> = None; // most-favorable extreme seen (for trail)
+    let mut mh = i64::MIN; // max high over holding window
+    let mut ml = i64::MAX; // min low over holding window
 
     let days = store.trading().days();
     let i0 = days.binary_search(&entry_day).ok()?;
@@ -184,6 +294,8 @@ fn scan_exit(
                 None => continue,
             };
             let (hi, lo) = (c.high as i64, c.low as i64);
+            mh = mh.max(hi);
+            ml = ml.min(lo);
 
             // 1) Stop-loss (loss side has priority).
             if let Some(slp) = sl {
@@ -192,7 +304,7 @@ fn scan_exit(
                     PosSide::Buy => lo <= slp,
                 };
                 if hit {
-                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: slp, reason: ExitReason::StopLoss });
+                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: slp, reason: ExitReason::StopLoss, max_high: mh, min_low: ml });
                 }
             }
 
@@ -205,7 +317,7 @@ fn scan_exit(
                         PosSide::Buy => lo <= level,
                     };
                     if hit {
-                        return Some(ExitOutcome { day: *day, bar, raw_px_x100: level, reason: ExitReason::TrailingStop });
+                        return Some(ExitOutcome { day: *day, bar, raw_px_x100: level, reason: ExitReason::TrailingStop, max_high: mh, min_low: ml });
                     }
                 }
             }
@@ -217,7 +329,7 @@ fn scan_exit(
                     PosSide::Buy => hi >= tp,
                 };
                 if hit {
-                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: tp, reason: ExitReason::Target });
+                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: tp, reason: ExitReason::Target, max_high: mh, min_low: ml });
                 }
             }
         }
@@ -228,6 +340,8 @@ fn scan_exit(
         bar: exit_bar,
         raw_px_x100: c,
         reason: ExitReason::Time,
+        max_high: if mh == i64::MIN { c } else { mh },
+        min_low: if ml == i64::MAX { c } else { ml },
     })
 }
 
@@ -268,22 +382,39 @@ fn trail_stop_level(basis_x100: i64, side: PosSide, best: Option<i64>, tr: Trail
     }
 }
 
-/// Expiries to iterate for a leg's expiry type.
-fn cycle_expiries(store: &DataStore, leg: &Leg) -> anyhow::Result<Vec<NaiveDate>> {
+/// Base expiry cycle to iterate for a leg's expiry type. Weekly/NextWeekly
+/// iterate every expiry; Monthly/NextMonthly iterate the monthlies.
+fn cycle_expiries(store: &DataStore, leg: &Leg) -> Vec<NaiveDate> {
     let cal = store.expiries();
-    let all: Vec<NaiveDate> = match leg.expiry {
-        ExpiryType::Weekly => cal.all().to_vec(),
-        ExpiryType::Monthly => cal
+    match leg.expiry {
+        ExpiryType::Weekly | ExpiryType::NextWeekly => cal.all().to_vec(),
+        ExpiryType::Monthly | ExpiryType::NextMonthly => cal
             .all()
             .iter()
             .copied()
             .filter(|e| cal.kind(*e) == Some(ExpiryKind::Monthly))
             .collect(),
-        ExpiryType::NextWeekly | ExpiryType::NextMonthly => {
-            anyhow::bail!("NEXT_WEEKLY/NEXT_MONTHLY land in Phase 3")
+    }
+}
+
+/// The expiry a leg actually trades, given the cycle anchor `cycle`.
+fn leg_traded_expiry(
+    cal: &idata::ExpiryCalendar,
+    cycle: NaiveDate,
+    et: ExpiryType,
+) -> Option<NaiveDate> {
+    match et {
+        ExpiryType::Weekly => Some(cycle),
+        ExpiryType::Monthly => cal.current_monthly(cycle),
+        ExpiryType::NextWeekly => cal.all().iter().copied().find(|e| *e > cycle),
+        ExpiryType::NextMonthly => {
+            let m = cal.current_monthly(cycle)?;
+            cal.all()
+                .iter()
+                .copied()
+                .find(|e| *e > m && cal.kind(*e) == Some(ExpiryKind::Monthly))
         }
-    };
-    Ok(all)
+    }
 }
 
 /// Run a backtest over `[from, to]`.
@@ -298,19 +429,24 @@ pub fn run_backtest(
     let mut result = BacktestResult::default();
     let mut trade_id: u32 = 0;
 
-    let expiries = cycle_expiries(store, &strat.legs[0])?;
-    // Data coverage bounds: an expiry whose schedule falls outside the available
-    // trading days would be clamped by `trading_day_before` to the nearest day,
-    // fabricating bogus same-day trades. Skip expiries beyond coverage.
+    let cycles = cycle_expiries(store, &strat.legs[0]);
+    let cal = store.expiries();
+    // Data coverage bounds: a schedule outside available days would be clamped by
+    // `trading_day_before`, fabricating bogus same-day trades. Skip those.
     let first_day = *trading.days().first().unwrap();
     let last_day = *trading.days().last().unwrap();
 
-    for expiry in expiries {
-        if expiry > last_day {
+    for cycle in cycles {
+        // leg[0]'s actually-traded expiry gates the trade window + coverage.
+        let lead_expiry = match leg_traded_expiry(cal, cycle, strat.legs[0].expiry) {
+            Some(e) => e,
+            None => continue,
+        };
+        if lead_expiry > last_day {
             continue; // settlement window not in the data
         }
         let anchor =
-            match trading.trading_day_before(expiry, strat.legs[0].entry.days_before_expiry) {
+            match trading.trading_day_before(lead_expiry, strat.legs[0].entry.days_before_expiry) {
                 Some(d) => d,
                 None => continue,
             };
@@ -323,7 +459,7 @@ pub fn run_backtest(
         let mut ok = true;
 
         for (li, leg) in strat.legs.iter().enumerate() {
-            match price_leg(store, strat, leg, li as u32 + 1, trade_id, expiry) {
+            match price_leg(store, strat, leg, li as u32 + 1, trade_id, cycle) {
                 Some(row) => pending.push(row),
                 None => {
                     ok = false;
@@ -349,9 +485,11 @@ fn price_leg(
     leg: &Leg,
     leg_id: u32,
     trade_id: u32,
-    expiry: NaiveDate,
+    cycle: NaiveDate,
 ) -> Option<TradeLegRow> {
     let trading = store.trading();
+    // Per-leg traded expiry (handles NEXT_WEEKLY/MONTHLY relative to the cycle).
+    let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
     let entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
     if exit_day < entry_day {
@@ -364,8 +502,14 @@ fn price_leg(
     let exp_days = to_days(expiry);
 
     let entry_spot = entry_snap.spot_bar(entry_bar)?[3] as i64;
-    let strikes = entry_snap.strikes_for(exp_days);
-    let strike = resolve_strike(strikes, entry_spot, leg.opt_type, leg.strike)?;
+    let strike = resolve_strike(
+        entry_snap.as_ref(),
+        exp_days,
+        entry_bar,
+        entry_spot,
+        leg.opt_type,
+        leg.strike,
+    )?;
     let raw_entry = entry_snap.contract_bar(exp_days, strike, leg.opt_type, entry_bar)?.close as i64;
     let entry_px = apply_slippage(raw_entry, leg.side, true, strat.slippage_pct);
 
@@ -391,6 +535,17 @@ fn price_leg(
         .map(|s| s[3] as i64)
         .unwrap_or(0);
 
+    // MAE/MFE (EOD convention): /entry_spot; SL adverse-cap on stop exits.
+    let (mae_pct, mfe_pct) = compute_mae_mfe(
+        leg.side,
+        entry_px,
+        entry_spot,
+        outcome.max_high,
+        outcome.min_low,
+        exit_px,
+        outcome.reason,
+    );
+
     Some(TradeLegRow {
         trade_id,
         leg_id,
@@ -410,8 +565,41 @@ fn price_leg(
         entry_x100: entry_px,
         exit_x100: exit_px,
         net_pnl_x100: net,
+        mae_pct,
+        mfe_pct,
         exit_reason: outcome.reason,
     })
+}
+
+/// MAE/MFE as percent of entry spot, EOD convention. The adverse extreme is
+/// capped at the stop fill for SL exits (SELL high→exit, BUY low→exit).
+fn compute_mae_mfe(
+    side: PosSide,
+    entry_x100: i64,
+    spot_x100: i64,
+    max_high: i64,
+    min_low: i64,
+    exit_x100: i64,
+    reason: ExitReason,
+) -> (f64, f64) {
+    if spot_x100 == 0 {
+        return (0.0, 0.0);
+    }
+    let mut high = max_high;
+    let mut low = min_low;
+    if reason == ExitReason::StopLoss {
+        match side {
+            PosSide::Sell => high = high.min(exit_x100),
+            PosSide::Buy => low = low.max(exit_x100),
+        }
+    }
+    let spot = spot_x100 as f64;
+    let entry = entry_x100 as f64;
+    let (mae, mfe) = match side {
+        PosSide::Sell => ((entry - high as f64) / spot, (entry - low as f64) / spot),
+        PosSide::Buy => ((low as f64 - entry) / spot, (high as f64 - entry) / spot),
+    };
+    (mae * 100.0, mfe * 100.0)
 }
 
 #[cfg(test)]
@@ -573,8 +761,18 @@ mod tests {
     fn nearest_and_offsets() {
         let strikes = [2_295_000i64, 2_300_000, 2_305_000, 2_310_000];
         assert_eq!(nearest_idx(&strikes, 2_301_000), Some(1));
-        assert_eq!(resolve_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Otm(1)), Some(2_305_000));
-        assert_eq!(resolve_strike(&strikes, 2_301_000, OptType::Pe, StrikeMode::Otm(1)), Some(2_295_000));
-        assert_eq!(resolve_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Itm(1)), Some(2_295_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Otm(1)), Some(2_305_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Pe, StrikeMode::Otm(1)), Some(2_295_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Itm(1)), Some(2_295_000));
+    }
+
+    #[test]
+    fn premium_pick_tiebreaks() {
+        // Two strikes equidistant in premium from target → nearer ATM wins.
+        let chain = [(2_295_000i64, 5000i64), (2_305_000, 5000)];
+        // target 50.00, atm 23000 → both |prem-target|=0, |strike-atm| 5000 each,
+        // CE prefers higher strike.
+        assert_eq!(pick_by_premium(&chain, 5000, 2_300_000, OptType::Ce), Some(2_305_000));
+        assert_eq!(pick_by_premium(&chain, 5000, 2_300_000, OptType::Pe), Some(2_295_000));
     }
 }

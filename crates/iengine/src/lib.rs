@@ -8,9 +8,11 @@
 //!
 //! Build-out order tracked in PLAN phases 2–4.
 
+pub mod analytics;
 pub mod engine;
 pub mod strategy;
 
+pub use analytics::{analyze, Analysis, Summary, TradeAnalytics};
 pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
 pub use strategy::{
     ExpiryType, Leg, StopBasis, StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,

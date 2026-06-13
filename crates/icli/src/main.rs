@@ -172,37 +172,22 @@ fn main() -> anyhow::Result<()> {
             let strat: iengine::Strategy = serde_json::from_str(&text)?;
             let store = idata::DataStore::open(std::path::Path::new(&data_dir), &strat.symbol)?;
             let res = iengine::run_backtest(&store, &strat, from_d, to_d)?;
-
-            let mut total_rupees = 0.0f64;
-            let mut total_points = 0i64;
-            for r in &res.rows {
-                total_points += r.net_pnl_x100;
-                total_rupees += (r.net_pnl_x100 as f64 / 100.0) * r.qty as f64;
-            }
+            let a = iengine::analyze(&res.rows);
+            let s = &a.summary;
             println!(
-                "backtest {} {}..{}: {} legs across trades, {} skipped",
-                strat.symbol, from, to, res.rows.len(), res.skipped
+                "backtest {} {}..{}: {} legs, {} trades, {} skipped",
+                strat.symbol, from, to, res.rows.len(), s.num_trades, res.skipped
             );
+            println!("total P&L: ₹{:.2}  ({:+.2}% NAV)", s.total_pnl_rupees, s.total_pnl_pct);
             println!(
-                "total P&L: {:.2} points, ₹{:.2}",
-                total_points as f64 / 100.0,
-                total_rupees
+                "win {:.1}%  avg win {:+.2}%  avg loss {:.2}%  maxDD {:.2}%  liveDD {:.2}%  CAGR {:.2}%  CAR/MDD {:.2}",
+                s.win_pct, s.avg_win_pct, s.avg_loss_pct, s.max_dd_pct, s.live_dd_max, s.cagr, s.car_mdd
             );
-            for r in res.rows.iter().take(12) {
+            println!("  {:>10} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9}", "entry", "exit", "pnl%", "cum", "dd%", "finalMAE", "liveDD");
+            for t in a.trades.iter().take(15) {
                 println!(
-                    "  T{:>3} L{} {:?} {:?} {} @ {} entry {} {:.2} -> exit {} {:.2}  spot {:.2}  net {:.2}",
-                    r.trade_id,
-                    r.leg_id,
-                    r.side,
-                    r.opt,
-                    r.strike_x100 / 100,
-                    r.expiry,
-                    r.entry_date,
-                    r.entry_x100 as f64 / 100.0,
-                    r.exit_date,
-                    r.exit_x100 as f64 / 100.0,
-                    r.entry_spot_x100 as f64 / 100.0,
-                    r.net_pnl_x100 as f64 / 100.0,
+                    "  {:>10} {:>10} {:>+8.2}% {:>9.2} {:>+8.2}% {:>+8.2}% {:>+8.2}%",
+                    t.entry_date, t.exit_date, t.pnl_pct, t.cumulative, t.dd_pct, t.final_mae, t.live_dd
                 );
             }
             Ok(())

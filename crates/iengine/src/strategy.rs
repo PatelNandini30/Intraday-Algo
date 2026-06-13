@@ -29,6 +29,18 @@ pub enum StrikeMode {
     /// Signed percent offset from spot, snapped to the nearest available strike.
     /// `dir`: +1 above spot, -1 below.
     PctOfAtm { pct: f64, dir: i8 },
+    /// Strike whose premium is closest to `target` (rupees).
+    ClosestPremium(f64),
+    /// Strike with premium >= `target`, closest to it.
+    PremiumGte(f64),
+    /// Strike with premium <= `target`, closest to it.
+    PremiumLte(f64),
+    /// Strike with premium in `[lower, upper]`, closest to `upper`.
+    PremiumRange { lower: f64, upper: f64 },
+    /// Strike at ATM ± `mult * (ATM_CE + ATM_PE)` points. `dir`: +1/-1.
+    StraddleWidth { mult: f64, dir: i8 },
+    /// Strike whose premium is closest to `pct%` of the ATM straddle premium.
+    AtmStraddlePremPct(f64),
 }
 
 /// Entry/exit timing: days-before-expiry + a clock minute-of-day.

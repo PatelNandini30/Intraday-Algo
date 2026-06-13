@@ -1,0 +1,272 @@
+//! Post-backtest analytics — EOD-parity formulas over the per-leg tradesheet.
+//!
+//! Per trade: net P&L, %P&L (÷ entry spot), CE/PE split, Net-MAE cross-pairing,
+//! compounding NAV from 100, peak/DD/%DD, Lowest-NAV and Actual-Live-DD using
+//! the **previous-trade peak** rule. Summary: totals, win/loss, CAGR, CAR/MDD.
+
+use chrono::NaiveDate;
+
+use idata::types::{OptType, PosSide};
+
+use crate::engine::TradeLegRow;
+
+/// Per-trade analytics row.
+#[derive(Debug, Clone)]
+pub struct TradeAnalytics {
+    pub trade_id: u32,
+    pub entry_date: NaiveDate,
+    pub exit_date: NaiveDate,
+    pub net_pnl_rupees: f64,
+    pub pnl_pct: f64,
+    pub ce_pnl_pct: f64,
+    pub pe_pnl_pct: f64,
+    pub final_mae: f64,
+    pub cumulative: f64,
+    pub peak: f64,
+    pub dd: f64,
+    pub dd_pct: f64,
+    pub lowest_nav: f64,
+    pub live_dd: f64,
+}
+
+/// Strategy-level summary.
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub num_trades: usize,
+    pub total_pnl_rupees: f64,
+    pub total_pnl_pct: f64,
+    pub win_pct: f64,
+    pub loss_pct: f64,
+    pub avg_win_pct: f64,
+    pub avg_loss_pct: f64,
+    pub max_dd_pct: f64,
+    pub cagr: f64,
+    pub car_mdd: f64,
+    pub live_dd_max: f64,
+    pub live_dd_avg: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Analysis {
+    pub trades: Vec<TradeAnalytics>,
+    pub summary: Summary,
+}
+
+/// Bullish leg = profits when the underlying rises (CE buy / PE sell).
+fn is_bullish(opt: OptType, side: PosSide) -> bool {
+    matches!((opt, side), (OptType::Ce, PosSide::Buy) | (OptType::Pe, PosSide::Sell))
+}
+
+/// Compute full analytics from the per-leg tradesheet.
+pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
+    if rows.is_empty() {
+        return Analysis::default();
+    }
+
+    // Group legs by trade id, preserving deterministic order.
+    use std::collections::BTreeMap;
+    let mut by_trade: BTreeMap<u32, Vec<&TradeLegRow>> = BTreeMap::new();
+    for r in rows {
+        by_trade.entry(r.trade_id).or_default().push(r);
+    }
+
+    // Order trades by (first-leg entry date, trade id).
+    let mut order: Vec<u32> = by_trade.keys().copied().collect();
+    order.sort_by(|a, b| {
+        let ea = by_trade[a][0].entry_date;
+        let eb = by_trade[b][0].entry_date;
+        ea.cmp(&eb).then(a.cmp(b))
+    });
+
+    let mut trades: Vec<TradeAnalytics> = Vec::with_capacity(order.len());
+    let mut prev_cum = 100.0f64;
+    let mut prev_peak = 100.0f64;
+
+    for tid in order {
+        let legs = &by_trade[&tid];
+        let entry_spot = legs[0].entry_spot_x100 as f64; // hundredths
+        let mut net_points_x100 = 0i64;
+        let mut net_rupees = 0.0f64;
+        let mut ce_pp = 0.0f64;
+        let mut pe_pp = 0.0f64;
+        // Net-MAE pairing accumulators.
+        let (mut bull_mae, mut bull_mfe, mut bear_mae, mut bear_mfe) = (0.0, 0.0, 0.0, 0.0);
+
+        for l in legs {
+            net_points_x100 += l.net_pnl_x100;
+            net_rupees += (l.net_pnl_x100 as f64 / 100.0) * l.qty as f64;
+            let leg_pct = if entry_spot != 0.0 {
+                l.net_pnl_x100 as f64 / entry_spot * 100.0
+            } else {
+                0.0
+            };
+            match l.opt {
+                OptType::Ce => ce_pp += leg_pct,
+                OptType::Pe => pe_pp += leg_pct,
+            }
+            if is_bullish(l.opt, l.side) {
+                bull_mae += l.mae_pct;
+                bull_mfe += l.mfe_pct;
+            } else {
+                bear_mae += l.mae_pct;
+                bear_mfe += l.mfe_pct;
+            }
+        }
+
+        let pnl_pct = if entry_spot != 0.0 {
+            net_points_x100 as f64 / entry_spot * 100.0
+        } else {
+            0.0
+        };
+        // Net MAE: min of the two cross-pairings.
+        let nm1 = bull_mae + bear_mfe;
+        let nm2 = bull_mfe + bear_mae;
+        let final_mae = nm1.min(nm2);
+
+        let cumulative = prev_cum * (1.0 + pnl_pct / 100.0);
+        let peak = prev_peak.max(cumulative);
+        let dd = cumulative - peak;
+        let dd_pct = if peak != 0.0 { dd / peak * 100.0 } else { 0.0 };
+        // Lowest NAV uses this trade's final MAE off the PREVIOUS cum/peak.
+        let lowest_nav = prev_cum * (1.0 + final_mae / 100.0);
+        let live_dd = if prev_peak != 0.0 {
+            (lowest_nav / prev_peak - 1.0) * 100.0
+        } else {
+            0.0
+        };
+
+        trades.push(TradeAnalytics {
+            trade_id: tid,
+            entry_date: legs[0].entry_date,
+            exit_date: legs.iter().map(|l| l.exit_date).max().unwrap(),
+            net_pnl_rupees: net_rupees,
+            pnl_pct,
+            ce_pnl_pct: ce_pp,
+            pe_pnl_pct: pe_pp,
+            final_mae,
+            cumulative,
+            peak,
+            dd,
+            dd_pct,
+            lowest_nav,
+            live_dd,
+        });
+
+        prev_cum = cumulative;
+        prev_peak = peak;
+    }
+
+    let summary = summarize(&trades);
+    Analysis { trades, summary }
+}
+
+fn summarize(trades: &[TradeAnalytics]) -> Summary {
+    let n = trades.len();
+    if n == 0 {
+        return Summary::default();
+    }
+    let total_pnl_rupees: f64 = trades.iter().map(|t| t.net_pnl_rupees).sum();
+    let total_pnl_pct: f64 = trades.iter().map(|t| t.pnl_pct).sum();
+    let wins: Vec<f64> = trades.iter().map(|t| t.pnl_pct).filter(|p| *p > 0.0).collect();
+    let losses: Vec<f64> = trades.iter().map(|t| t.pnl_pct).filter(|p| *p < 0.0).collect();
+    let win_pct = wins.len() as f64 / n as f64 * 100.0;
+    let loss_pct = losses.len() as f64 / n as f64 * 100.0;
+    let avg_win_pct = if wins.is_empty() { 0.0 } else { wins.iter().sum::<f64>() / wins.len() as f64 };
+    let avg_loss_pct = if losses.is_empty() { 0.0 } else { losses.iter().sum::<f64>() / losses.len() as f64 };
+    let max_dd_pct = trades.iter().map(|t| t.dd_pct).fold(0.0, f64::min);
+
+    let live_dds: Vec<f64> = trades.iter().map(|t| t.live_dd).collect();
+    let live_dd_max = live_dds.iter().cloned().fold(0.0, f64::min);
+    let live_dd_avg = live_dds.iter().sum::<f64>() / n as f64;
+
+    // CAGR off the compounding NAV.
+    let final_nav = trades.last().unwrap().cumulative;
+    let span_days = (trades.last().unwrap().exit_date - trades[0].entry_date).num_days().max(1) as f64;
+    let years = (span_days / 365.25).max(1.0 / 365.25);
+    let cagr = ((final_nav / 100.0).powf(1.0 / years) - 1.0) * 100.0;
+    let car_mdd = if max_dd_pct.abs() > 1e-9 { (cagr / 100.0) / max_dd_pct.abs() } else { 0.0 };
+
+    Summary {
+        num_trades: n,
+        total_pnl_rupees,
+        total_pnl_pct,
+        win_pct,
+        loss_pct,
+        avg_win_pct,
+        avg_loss_pct,
+        max_dd_pct,
+        cagr,
+        car_mdd,
+        live_dd_max,
+        live_dd_avg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ExitReason;
+
+    fn leg(trade: u32, opt: OptType, side: PosSide, net_x100: i64, spot_x100: i64, mae: f64, mfe: f64, day: (i32, u32, u32)) -> TradeLegRow {
+        let d = NaiveDate::from_ymd_opt(day.0, day.1, day.2).unwrap();
+        TradeLegRow {
+            trade_id: trade,
+            leg_id: 1,
+            entry_date: d,
+            exit_date: d,
+            expiry: d,
+            opt,
+            side,
+            strike_x100: 0,
+            qty: 75,
+            entry_minute: 0,
+            exit_minute: 0,
+            entry_spot_x100: spot_x100,
+            exit_spot_x100: spot_x100,
+            raw_entry_x100: 0,
+            raw_exit_x100: 0,
+            entry_x100: 0,
+            exit_x100: 0,
+            net_pnl_x100: net_x100,
+            mae_pct: mae,
+            mfe_pct: mfe,
+            exit_reason: ExitReason::Time,
+        }
+    }
+
+    #[test]
+    fn cumulative_and_live_dd() {
+        // Two trades, single CE-sell leg each. Spot 10000 (=100.00). net 200 → +2%.
+        let rows = vec![
+            leg(1, OptType::Ce, PosSide::Sell, 200, 1_000_000, -5.0, 1.0, (2025, 1, 1)),
+            leg(2, OptType::Ce, PosSide::Sell, 300, 1_000_000, -3.0, 2.0, (2025, 1, 2)),
+        ];
+        let a = analyze(&rows);
+        assert_eq!(a.trades.len(), 2);
+        // pnl_pct: 200/1_000_000*100 = 0.02% ... small; use bigger to be meaningful.
+        // Trade1 cum = 100*(1+0.0002)=100.02; trade2 from there.
+        let t1 = &a.trades[0];
+        assert!((t1.pnl_pct - 0.02).abs() < 1e-9);
+        // final_mae bearish (CE sell) → nm1 = bear_mfe = +1; nm2 = bear_mae = -5; min = -5
+        assert!((t1.final_mae - (-5.0)).abs() < 1e-9);
+        // lowest_nav = 100 * (1 - 0.05) = 95; live_dd = (95/100-1)*100 = -5
+        assert!((t1.lowest_nav - 95.0).abs() < 1e-9);
+        assert!((t1.live_dd - (-5.0)).abs() < 1e-9);
+        assert_eq!(a.summary.num_trades, 2);
+        assert!((a.summary.live_dd_max - (-5.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn straddle_net_mae_pairing() {
+        // CE sell + PE sell (both bearish & bullish resp.? CE sell=bearish, PE sell=bullish)
+        // bull = PE sell: mae=-2, mfe=+3 ; bear = CE sell: mae=-4, mfe=+1
+        // nm1 = bull_mae + bear_mfe = -2 + 1 = -1 ; nm2 = bull_mfe + bear_mae = 3 + -4 = -1 ; min -1
+        let rows = vec![
+            leg(1, OptType::Ce, PosSide::Sell, 100, 1_000_000, -4.0, 1.0, (2025, 1, 1)),
+            leg(1, OptType::Pe, PosSide::Sell, 100, 1_000_000, -2.0, 3.0, (2025, 1, 1)),
+        ];
+        let a = analyze(&rows);
+        assert_eq!(a.trades.len(), 1);
+        assert!((a.trades[0].final_mae - (-1.0)).abs() < 1e-9);
+    }
+}
