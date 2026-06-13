@@ -1,0 +1,13 @@
+{
+  "symbol": "MIDCPNIFTY",
+  "lot_size": 75,
+  "slippage_pct": 0.0,
+  "legs": [
+    { "opt_type": "Ce", "side": "Sell", "lots": 1, "expiry": "Weekly", "strike": "Atm",
+      "entry": { "days_before_expiry": 1, "minute_of_day": 567 },
+      "exit":  { "days_before_expiry": 0, "minute_of_day": 915 } },
+    { "opt_type": "Pe", "side": "Sell", "lots": 1, "expiry": "Weekly", "strike": "Atm",
+      "entry": { "days_before_expiry": 1, "minute_of_day": 567 },
+      "exit":  { "days_before_expiry": 0, "minute_of_day": 915 } }
+  ]
+}
