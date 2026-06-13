@@ -259,6 +259,7 @@ mod tests {
                 re_entry: None,
             }],
             overall: None,
+            filter: None,
         }
     }
 

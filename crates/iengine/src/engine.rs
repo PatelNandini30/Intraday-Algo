@@ -459,6 +459,12 @@ pub fn run_backtest(
         if anchor < from || anchor > to || anchor < first_day {
             continue;
         }
+        // Entry filter / fixed-entry gate.
+        if let Some(f) = &strat.filter {
+            if !f.allows(anchor) {
+                continue;
+            }
+        }
 
         trade_id += 1;
 
@@ -960,7 +966,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None }
     }
 
     #[test]
@@ -1073,6 +1079,17 @@ mod tests {
         assert_eq!(res.rows[0].net_pnl_x100, -5000); // 100 - 150
         assert_eq!(res.rows[1].exit_reason, ExitReason::Time);
         assert_eq!(res.rows[1].net_pnl_x100, 8000); // 100 - 20
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entry_filter_blocks_weekday() {
+        // Entry day is Wed 2025-01-29; filter allows Mondays only → no trades.
+        let (root, store) = build_store("filt", &[(360, Bar { open: 2100, high: 2200, low: 1900, close: 2000, volume: 1 })]);
+        let mut s = strat(leg_atm_sell_ce(StopSpec::default()));
+        s.filter = Some(crate::strategy::EntryFilter { weekdays: vec![1], allow_dates: vec![], block_dates: vec![] });
+        let res = run_backtest(&store, &s, d(2025, 1, 1), d(2025, 1, 31)).unwrap();
+        assert_eq!(res.rows.len(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

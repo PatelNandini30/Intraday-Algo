@@ -138,6 +138,41 @@ pub struct OverallStop {
     pub target: Option<OverallLevel>,
 }
 
+/// Entry filter / fixed-entry gate: restrict which entry days are allowed.
+/// All fields optional; empty = no restriction on that dimension.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EntryFilter {
+    /// Allowed weekdays, 1=Mon..7=Sun. Empty = all.
+    #[serde(default)]
+    pub weekdays: Vec<u8>,
+    /// Explicit allow-list of entry dates (fixed entry). Empty = all.
+    #[serde(default)]
+    pub allow_dates: Vec<chrono::NaiveDate>,
+    /// Dates to block from entry.
+    #[serde(default)]
+    pub block_dates: Vec<chrono::NaiveDate>,
+}
+
+impl EntryFilter {
+    /// Whether the trade may enter on `day`.
+    pub fn allows(&self, day: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        if !self.weekdays.is_empty() {
+            let wd = day.weekday().number_from_monday() as u8;
+            if !self.weekdays.contains(&wd) {
+                return false;
+            }
+        }
+        if !self.allow_dates.is_empty() && !self.allow_dates.contains(&day) {
+            return false;
+        }
+        if self.block_dates.contains(&day) {
+            return false;
+        }
+        true
+    }
+}
+
 /// A full strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Strategy {
@@ -149,4 +184,7 @@ pub struct Strategy {
     /// Optional portfolio SL/target (combined MTM across all legs).
     #[serde(default)]
     pub overall: Option<OverallStop>,
+    /// Optional entry filter / fixed-entry gate.
+    #[serde(default)]
+    pub filter: Option<EntryFilter>,
 }

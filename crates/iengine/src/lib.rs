@@ -15,8 +15,8 @@ pub mod strategy;
 pub use analytics::{analyze, Analysis, Summary, TradeAnalytics};
 pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
 pub use strategy::{
-    ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, StopBasis, StopLevel,
-    StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,
+    EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, StopBasis,
+    StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,
 };
 
 /// Engine ABI marker.
