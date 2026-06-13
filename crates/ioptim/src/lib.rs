@@ -257,6 +257,7 @@ mod tests {
                 exit: TimingSpec { days_before_expiry: 0, minute_of_day: 915 },
                 stop: StopSpec::default(),
             }],
+            overall: None,
         }
     }
 

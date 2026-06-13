@@ -17,8 +17,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use chrono::{NaiveDate, Utc};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::csvio::{for_each_bar_file, RawBar};
@@ -223,30 +226,46 @@ pub fn run_migration(cfg: &MigrateConfig) -> anyhow::Result<MigrateReport> {
         cfg.to
     );
 
-    let mut writers: HashMap<(i32, u32), BufWriter<File>> = HashMap::new();
-    let mut rec = [0u8; REC_LEN];
-    for (ci, cand) in candidates.iter().enumerate() {
-        if ci % 1000 == 0 && ci > 0 {
-            tracing::info!("  scanned {}/{} files", ci, candidates.len());
-        }
+    // Parallel scan: each file streams once, buffers its records per month
+    // locally, then appends to the shared month-shard writers under one lock per
+    // (file, month). Memory bounded to one contract's records at a time.
+    let writers: Mutex<HashMap<(i32, u32), BufWriter<File>>> = Mutex::new(HashMap::new());
+    let bars = AtomicU64::new(0);
+    let scanned = AtomicU64::new(0);
+    let n = candidates.len();
+    candidates.par_iter().for_each(|cand| {
         let opt_u8 = cand.opt.as_u8();
-        let expiry_days = cand.expiry_days;
-        let strike = cand.strike_x100;
+        let mut local: HashMap<(i32, u32), Vec<u8>> = HashMap::new();
+        let mut rec = [0u8; REC_LEN];
         let res = for_each_bar_file(&cand.path, cfg.from, cfg.to, |b: RawBar| {
-            let ym = year_month(b.date);
-            let w = writers.entry(ym).or_insert_with(|| {
-                let p = shard_path(&shard_dir, ym);
-                BufWriter::with_capacity(1 << 20, File::create(p).expect("create shard"))
-            });
-            enc_rec(&mut rec, to_days(b.date), b.bar, opt_u8, expiry_days, &b, strike);
-            let _ = w.write_all(&rec);
-            report.bars_total += 1;
+            enc_rec(&mut rec, to_days(b.date), b.bar, opt_u8, cand.expiry_days, &b, cand.strike_x100);
+            local.entry(year_month(b.date)).or_default().extend_from_slice(&rec);
         });
         if let Err(e) = res {
             tracing::warn!("  failed reading {}: {e}", cand.path.display());
         }
-    }
-    for (_, mut w) in writers {
+        let mut local_bars = 0u64;
+        {
+            let mut w = writers.lock().unwrap();
+            for (ym, buf) in local {
+                local_bars += (buf.len() / REC_LEN) as u64;
+                let wr = w.entry(ym).or_insert_with(|| {
+                    BufWriter::with_capacity(
+                        1 << 20,
+                        File::create(shard_path(&shard_dir, ym)).expect("create shard"),
+                    )
+                });
+                wr.write_all(&buf).expect("write shard");
+            }
+        }
+        bars.fetch_add(local_bars, Ordering::Relaxed);
+        let s = scanned.fetch_add(1, Ordering::Relaxed) + 1;
+        if s % 2000 == 0 {
+            tracing::info!("  scanned {}/{} files", s, n);
+        }
+    });
+    report.bars_total = bars.load(Ordering::Relaxed);
+    for (_, mut w) in writers.into_inner().unwrap() {
         w.flush()?;
     }
 

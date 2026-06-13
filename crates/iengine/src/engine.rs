@@ -14,7 +14,10 @@ use idata::snapshot::SnapshotReader;
 use idata::types::{OptType, PosSide, BARS_PER_DAY};
 use idata::DataStore;
 
-use crate::strategy::{ExpiryType, Leg, StopBasis, StopLevel, StopSpec, StrikeMode, Strategy, TrailSpec};
+use crate::strategy::{
+    ExpiryType, Leg, OverallBasis, OverallStop, StopBasis, StopLevel, StopSpec, StrikeMode,
+    Strategy, TrailSpec,
+};
 
 /// Why a trade leg exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +27,9 @@ pub enum ExitReason {
     StopLoss,
     Target,
     TrailingStop,
+    /// Portfolio-level stop / target (whole trade exits together).
+    OverallSl,
+    OverallTarget,
 }
 
 /// One priced leg of one trade.
@@ -455,24 +461,35 @@ pub fn run_backtest(
         }
 
         trade_id += 1;
-        let mut pending: Vec<TradeLegRow> = Vec::with_capacity(strat.legs.len());
-        let mut ok = true;
 
-        for (li, leg) in strat.legs.iter().enumerate() {
-            match price_leg(store, strat, leg, li as u32 + 1, trade_id, cycle) {
-                Some(row) => pending.push(row),
-                None => {
-                    ok = false;
-                    break;
+        let pending: Option<Vec<TradeLegRow>> = match &strat.overall {
+            Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id),
+            None => {
+                let mut rows = Vec::with_capacity(strat.legs.len());
+                let mut ok = true;
+                for (li, leg) in strat.legs.iter().enumerate() {
+                    match price_leg(store, strat, leg, li as u32 + 1, trade_id, cycle) {
+                        Some(row) => rows.push(row),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    Some(rows)
+                } else {
+                    None
                 }
             }
-        }
+        };
 
-        if ok {
-            result.rows.append(&mut pending);
-        } else {
-            trade_id -= 1;
-            result.skipped += 1;
+        match pending {
+            Some(mut rows) => result.rows.append(&mut rows),
+            None => {
+                trade_id -= 1;
+                result.skipped += 1;
+            }
         }
     }
 
@@ -602,6 +619,197 @@ fn compute_mae_mfe(
     (mae * 100.0, mfe * 100.0)
 }
 
+struct LegCtx {
+    leg_id: u32,
+    exp_days: i32,
+    expiry: NaiveDate,
+    strike: i64,
+    opt: OptType,
+    side: PosSide,
+    qty: i64,
+    entry_minute: u16,
+    entry_px: i64,
+    raw_entry: i64,
+    entry_spot: i64,
+    entry_day: NaiveDate,
+    entry_bar: u16,
+    exit_day: NaiveDate,
+    exit_bar: u16,
+}
+
+/// Price a whole trade under a portfolio (overall) SL/target: scan the shared
+/// holding window minute-by-minute, exit all legs together when combined MTM
+/// breaches. Requires all legs to share the entry/exit schedule.
+fn price_trade_overall(
+    store: &DataStore,
+    strat: &Strategy,
+    ov: &OverallStop,
+    cycle: NaiveDate,
+    trade_id: u32,
+) -> Option<Vec<TradeLegRow>> {
+    let trading = store.trading();
+    let mut ctxs: Vec<LegCtx> = Vec::with_capacity(strat.legs.len());
+    for (li, leg) in strat.legs.iter().enumerate() {
+        let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
+        let entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
+        let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
+        if exit_day < entry_day {
+            return None;
+        }
+        let entry_bar = leg.entry.bar()?;
+        let exit_bar = leg.exit.bar()?;
+        let snap = store.day(entry_day)?;
+        let exp_days = to_days(expiry);
+        let entry_spot = snap.spot_bar(entry_bar)?[3] as i64;
+        let strike =
+            resolve_strike(snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike)?;
+        let raw_entry = snap.contract_bar(exp_days, strike, leg.opt_type, entry_bar)?.close as i64;
+        let entry_px = apply_slippage(raw_entry, leg.side, true, strat.slippage_pct);
+        ctxs.push(LegCtx {
+            leg_id: li as u32 + 1,
+            exp_days,
+            expiry,
+            strike,
+            opt: leg.opt_type,
+            side: leg.side,
+            qty: leg.lots as i64 * strat.lot_size,
+            entry_minute: leg.entry.minute_of_day,
+            entry_px,
+            raw_entry,
+            entry_spot,
+            entry_day,
+            entry_bar,
+            exit_day,
+            exit_bar,
+        });
+    }
+    if ctxs.is_empty() {
+        return None;
+    }
+    // Overall mode requires a shared schedule across legs.
+    let e0d = ctxs[0].entry_day;
+    let e0b = ctxs[0].entry_bar;
+    let x0d = ctxs[0].exit_day;
+    let x0b = ctxs[0].exit_bar;
+    if ctxs.iter().any(|c| c.entry_day != e0d || c.entry_bar != e0b || c.exit_day != x0d || c.exit_bar != x0b) {
+        return None;
+    }
+
+    let total_prem: f64 = ctxs.iter().map(|c| c.entry_px as f64 / 100.0 * c.qty as f64).sum();
+    let amount = |lvl: crate::strategy::OverallLevel| match lvl.basis {
+        OverallBasis::Amount => lvl.value,
+        OverallBasis::PremiumPct => lvl.value / 100.0 * total_prem,
+    };
+    let sl_amt = ov.sl.map(amount);
+    let tgt_amt = ov.target.map(amount);
+
+    let mut last_close: Vec<i64> = ctxs.iter().map(|c| c.raw_entry).collect();
+    let mut mh: Vec<i64> = vec![i64::MIN; ctxs.len()];
+    let mut ml: Vec<i64> = vec![i64::MAX; ctxs.len()];
+
+    let days = trading.days();
+    let i0 = days.binary_search(&e0d).ok()?;
+    let i1 = days.binary_search(&x0d).ok()?;
+    let mut exit_day = x0d;
+    let mut exit_bar = x0b;
+    let mut reason = ExitReason::Time;
+
+    'scan: for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+        let snap = match store.day(*day) {
+            Some(s) => s,
+            None => continue,
+        };
+        let start = if di == i0 { e0b + 1 } else { 0 };
+        let end = if di == i1 { x0b } else { BARS_PER_DAY - 1 };
+        for bar in start..=end {
+            for (k, c) in ctxs.iter().enumerate() {
+                if let Some(b) = snap.contract_bar(c.exp_days, c.strike, c.opt, bar) {
+                    last_close[k] = b.close as i64;
+                    mh[k] = mh[k].max(b.high as i64);
+                    ml[k] = ml[k].min(b.low as i64);
+                }
+            }
+            let combined: f64 = ctxs
+                .iter()
+                .enumerate()
+                .map(|(k, c)| {
+                    let pnl = match c.side {
+                        PosSide::Sell => c.entry_px - last_close[k],
+                        PosSide::Buy => last_close[k] - c.entry_px,
+                    };
+                    (pnl as f64 / 100.0) * c.qty as f64
+                })
+                .sum();
+            if let Some(s) = sl_amt {
+                if combined <= -s {
+                    reason = ExitReason::OverallSl;
+                    exit_day = *day;
+                    exit_bar = bar;
+                    break 'scan;
+                }
+            }
+            if let Some(t) = tgt_amt {
+                if combined >= t {
+                    reason = ExitReason::OverallTarget;
+                    exit_day = *day;
+                    exit_bar = bar;
+                    break 'scan;
+                }
+            }
+        }
+    }
+
+    let exit_snap = store.day(exit_day);
+    let exit_spot = exit_snap
+        .as_ref()
+        .and_then(|s| s.spot_bar(exit_bar))
+        .map(|s| s[3] as i64)
+        .unwrap_or(0);
+
+    let mut rows = Vec::with_capacity(ctxs.len());
+    for (k, c) in ctxs.iter().enumerate() {
+        let raw_exit = last_close[k];
+        let exit_px = apply_slippage(raw_exit, c.side, false, strat.slippage_pct);
+        let net = match c.side {
+            PosSide::Sell => c.entry_px - exit_px,
+            PosSide::Buy => exit_px - c.entry_px,
+        };
+        let (mae_pct, mfe_pct) = compute_mae_mfe(
+            c.side,
+            c.entry_px,
+            c.entry_spot,
+            if mh[k] == i64::MIN { raw_exit } else { mh[k] },
+            if ml[k] == i64::MAX { raw_exit } else { ml[k] },
+            exit_px,
+            reason,
+        );
+        rows.push(TradeLegRow {
+            trade_id,
+            leg_id: c.leg_id,
+            entry_date: c.entry_day,
+            exit_date: exit_day,
+            expiry: c.expiry,
+            opt: c.opt,
+            side: c.side,
+            strike_x100: c.strike,
+            qty: c.qty,
+            entry_minute: c.entry_minute,
+            exit_minute: idata::types::SESSION_START_MIN + exit_bar,
+            entry_spot_x100: c.entry_spot,
+            exit_spot_x100: exit_spot,
+            raw_entry_x100: c.raw_entry,
+            raw_exit_x100: raw_exit,
+            entry_x100: c.entry_px,
+            exit_x100: exit_px,
+            net_pnl_x100: net,
+            mae_pct,
+            mfe_pct,
+            exit_reason: reason,
+        });
+    }
+    Some(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,7 +878,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg] }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None }
     }
 
     #[test]

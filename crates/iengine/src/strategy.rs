@@ -104,6 +104,28 @@ pub struct Leg {
     pub stop: StopSpec,
 }
 
+/// Basis for an overall (portfolio) stop level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverallBasis {
+    /// Absolute rupees of combined MTM.
+    Amount,
+    /// Percent of total entry premium deployed (Σ entry_px × qty).
+    PremiumPct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OverallLevel {
+    pub basis: OverallBasis,
+    pub value: f64,
+}
+
+/// Portfolio-level exit: closes the whole trade when combined MTM breaches.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct OverallStop {
+    pub sl: Option<OverallLevel>,
+    pub target: Option<OverallLevel>,
+}
+
 /// A full strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Strategy {
@@ -112,4 +134,7 @@ pub struct Strategy {
     /// Per-side slippage percent (0..100).
     pub slippage_pct: f64,
     pub legs: Vec<Leg>,
+    /// Optional portfolio SL/target (combined MTM across all legs).
+    #[serde(default)]
+    pub overall: Option<OverallStop>,
 }

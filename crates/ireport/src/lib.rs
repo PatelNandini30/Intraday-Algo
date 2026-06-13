@@ -23,6 +23,8 @@ fn reason_str(r: ExitReason) -> &'static str {
         ExitReason::StopLoss => "SL",
         ExitReason::Target => "TARGET",
         ExitReason::TrailingStop => "TRAIL_SL",
+        ExitReason::OverallSl => "OVERALL_SL",
+        ExitReason::OverallTarget => "OVERALL_TARGET",
     }
 }
 
