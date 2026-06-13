@@ -371,6 +371,11 @@ impl SnapshotReader {
         self.contract_count
     }
 
+    /// Size of the mapped file in bytes (for the loader's byte-bounded LRU).
+    pub fn len_bytes(&self) -> usize {
+        self.mmap.len()
+    }
+
     /// Spot OHLC (`*100`) at session bar `bar`, or `None` if missing/out-of-range.
     pub fn spot_bar(&self, bar: u16) -> Option<[i32; 4]> {
         if bar >= self.minute_count {

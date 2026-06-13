@@ -21,6 +21,7 @@ pub mod loader;
 pub mod migrate;
 
 pub use calendar::{ExpiryCalendar, ExpiryKind, TradingCalendar};
+pub use loader::DataStore;
 pub use manifest::Manifest;
 pub use migrate::{run_migration, MigrateConfig, MigrateReport};
 pub use snapshot::{Bar, DaySnapshotBuilder, SnapshotReader};

@@ -8,7 +8,11 @@
 //!
 //! Build-out order tracked in PLAN phases 2–4.
 
+pub mod engine;
 pub mod strategy;
 
-/// Crate version marker (placeholder until the engine lands in Phase 2).
+pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
+pub use strategy::{ExpiryType, Leg, Strategy, StrikeMode, TimingSpec};
+
+/// Engine ABI marker.
 pub const ENGINE_ABI: u32 = 1;

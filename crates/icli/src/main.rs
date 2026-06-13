@@ -83,6 +83,10 @@ enum Cmd {
         strategy: String,
         #[arg(long, default_value = DEFAULT_DATA_DIR)]
         data_dir: String,
+        #[arg(long, default_value = DEFAULT_FROM)]
+        from: String,
+        #[arg(long, default_value = DEFAULT_TO)]
+        to: String,
     },
     /// Run a parameter-sweep optimization from a spec JSON file.
     Optimize {
@@ -154,7 +158,55 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Cmd::Backtest { .. } => anyhow::bail!("backtest not yet implemented — Phase 2"),
+        Cmd::Backtest {
+            strategy,
+            data_dir,
+            from,
+            to,
+        } => {
+            let from_d = idata::dates::parse_iso(&from)
+                .ok_or_else(|| anyhow::anyhow!("bad --from: {from}"))?;
+            let to_d =
+                idata::dates::parse_iso(&to).ok_or_else(|| anyhow::anyhow!("bad --to: {to}"))?;
+            let text = std::fs::read_to_string(&strategy)?;
+            let strat: iengine::Strategy = serde_json::from_str(&text)?;
+            let store = idata::DataStore::open(std::path::Path::new(&data_dir), &strat.symbol)?;
+            let res = iengine::run_backtest(&store, &strat, from_d, to_d)?;
+
+            let mut total_rupees = 0.0f64;
+            let mut total_points = 0i64;
+            for r in &res.rows {
+                total_points += r.net_pnl_x100;
+                total_rupees += (r.net_pnl_x100 as f64 / 100.0) * r.qty as f64;
+            }
+            println!(
+                "backtest {} {}..{}: {} legs across trades, {} skipped",
+                strat.symbol, from, to, res.rows.len(), res.skipped
+            );
+            println!(
+                "total P&L: {:.2} points, ₹{:.2}",
+                total_points as f64 / 100.0,
+                total_rupees
+            );
+            for r in res.rows.iter().take(12) {
+                println!(
+                    "  T{:>3} L{} {:?} {:?} {} @ {} entry {} {:.2} -> exit {} {:.2}  spot {:.2}  net {:.2}",
+                    r.trade_id,
+                    r.leg_id,
+                    r.side,
+                    r.opt,
+                    r.strike_x100 / 100,
+                    r.expiry,
+                    r.entry_date,
+                    r.entry_x100 as f64 / 100.0,
+                    r.exit_date,
+                    r.exit_x100 as f64 / 100.0,
+                    r.entry_spot_x100 as f64 / 100.0,
+                    r.net_pnl_x100 as f64 / 100.0,
+                );
+            }
+            Ok(())
+        }
         Cmd::Optimize { .. } => anyhow::bail!("optimize not yet implemented — Phase 6"),
     }
 }
