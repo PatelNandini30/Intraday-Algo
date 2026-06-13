@@ -167,6 +167,7 @@ fn analysis_json(a: &iengine::Analysis, skipped: u32) -> Value {
                 "pnl_pct": t.pnl_pct,
                 "net_pnl_rupees": t.net_pnl_rupees,
                 "cumulative": t.cumulative,
+                "peak": t.peak,
                 "dd_pct": t.dd_pct,
                 "final_mae": t.final_mae,
                 "live_dd": t.live_dd,

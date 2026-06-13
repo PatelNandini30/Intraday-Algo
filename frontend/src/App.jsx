@@ -1,72 +1,52 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
+import { Plus, Trash2, Play, Sun, Moon, Clock } from "lucide-react";
+import {
+  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine,
+} from "recharts";
 
-// ---- helpers ---------------------------------------------------------------
-const toMin = (hhmm) => {
-  const [h, m] = hhmm.split(":").map(Number);
-  return h * 60 + m;
-};
+const toMin = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
 const num = (v, d = 2) => (v == null || isNaN(v) ? "-" : Number(v).toFixed(d));
 const cls = (v) => (v >= 0 ? "pos" : "neg");
 
 const INDEXES = ["NIFTY", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY"];
-const EXPIRIES = [
-  ["Weekly", "Weekly"],
-  ["NextWeekly", "Next Weekly"],
-  ["Monthly", "Monthly"],
-  ["NextMonthly", "Next Monthly"],
+const EXPIRIES = [["Weekly", "Weekly"], ["NextWeekly", "Next Weekly"], ["Monthly", "Monthly"], ["NextMonthly", "Next Monthly"]];
+const CRITERIA = [
+  ["strike_type", "Strike Type"], ["closest_premium", "Closest Premium"],
+  ["premium_gte", "Premium ≥"], ["premium_lte", "Premium ≤"], ["premium_range", "Premium Range"],
+  ["straddle_width", "Straddle Width"], ["pct_of_atm", "% of ATM"], ["atm_straddle_prem_pct", "ATM Straddle Premium %"],
 ];
-const STRIKE_MODES = [
-  ["Atm", "ATM"],
-  ["Otm", "OTM (n strikes)"],
-  ["Itm", "ITM (n strikes)"],
-  ["PctOfAtm", "% of ATM"],
-  ["ClosestPremium", "Closest Premium"],
-  ["PremiumGte", "Premium ≥"],
-  ["PremiumLte", "Premium ≤"],
-  ["PremiumRange", "Premium Range"],
-  ["StraddleWidth", "Straddle Width"],
-  ["AtmStraddlePremPct", "ATM Straddle %"],
-];
+const STRIKE_TYPES = (() => {
+  const a = [];
+  for (let i = 20; i >= 1; i--) a.push("ITM " + i);
+  a.push("ATM");
+  for (let i = 1; i <= 20; i++) a.push("OTM " + i);
+  return a;
+})();
 
 const newLeg = (opt = "Ce", side = "Sell") => ({
-  side,
-  lots: 1,
-  opt,
-  expiry: "Weekly",
-  strikeMode: "Atm",
-  sVal: 1,
-  sDir: 1,
-  sLow: 30,
-  sHigh: 100,
-  sMult: 0.5,
-  slOn: false,
-  slBasis: "Pct",
-  slVal: 30,
-  tgtOn: false,
-  tgtBasis: "Pct",
-  tgtVal: 40,
-  trOn: false,
-  trBasis: "Pct",
-  trTrigger: 20,
-  trTrail: 10,
-  reOn: false,
-  reMax: 1,
-  reFresh: true,
+  side, lots: 1, opt, expiry: "Weekly",
+  criteria: "strike_type", strikeType: "ATM",
+  premium: 50, lower: 30, upper: 100, mult: 0.5, dir: 1, pct: 2,
+  slOn: false, slBasis: "Pct", slVal: 30,
+  tgtOn: false, tgtBasis: "Pct", tgtVal: 40,
+  trOn: false, trBasis: "Pct", trTrigger: 20, trTrail: 10,
+  reOn: false, reMax: 1, reFresh: true,
 });
 
-// Map a leg's UI strike fields → engine StrikeMode JSON (serde enum shape).
 function buildStrike(l) {
-  switch (l.strikeMode) {
-    case "Atm": return "Atm";
-    case "Otm": return { Otm: Number(l.sVal) };
-    case "Itm": return { Itm: Number(l.sVal) };
-    case "PctOfAtm": return { PctOfAtm: { pct: Number(l.sVal), dir: Number(l.sDir) } };
-    case "ClosestPremium": return { ClosestPremium: Number(l.sVal) };
-    case "PremiumGte": return { PremiumGte: Number(l.sVal) };
-    case "PremiumLte": return { PremiumLte: Number(l.sVal) };
-    case "PremiumRange": return { PremiumRange: { lower: Number(l.sLow), upper: Number(l.sHigh) } };
-    case "StraddleWidth": return { StraddleWidth: { mult: Number(l.sMult), dir: Number(l.sDir) } };
-    case "AtmStraddlePremPct": return { AtmStraddlePremPct: Number(l.sVal) };
+  switch (l.criteria) {
+    case "strike_type": {
+      if (l.strikeType === "ATM") return "Atm";
+      const [k, n] = l.strikeType.split(" ");
+      return k === "OTM" ? { Otm: Number(n) } : { Itm: Number(n) };
+    }
+    case "closest_premium": return { ClosestPremium: Number(l.premium) };
+    case "premium_gte": return { PremiumGte: Number(l.premium) };
+    case "premium_lte": return { PremiumLte: Number(l.premium) };
+    case "premium_range": return { PremiumRange: { lower: Number(l.lower), upper: Number(l.upper) } };
+    case "straddle_width": return { StraddleWidth: { mult: Number(l.mult), dir: Number(l.dir) } };
+    case "pct_of_atm": return { PctOfAtm: { pct: Number(l.pct), dir: Number(l.dir) } };
+    case "atm_straddle_prem_pct": return { AtmStraddlePremPct: Number(l.pct) };
     default: return "Atm";
   }
 }
@@ -75,13 +55,7 @@ function buildStrategy(s) {
   const entry = { days_before_expiry: Number(s.entryDte), minute_of_day: toMin(s.entryTime) };
   const exit = { days_before_expiry: Number(s.exitDte), minute_of_day: toMin(s.exitTime) };
   const legs = s.legs.map((l) => ({
-    opt_type: l.opt,
-    side: l.side,
-    lots: Number(l.lots),
-    expiry: l.expiry,
-    strike: buildStrike(l),
-    entry,
-    exit,
+    opt_type: l.opt, side: l.side, lots: Number(l.lots), expiry: l.expiry, strike: buildStrike(l), entry, exit,
     stop: {
       sl: l.slOn ? { basis: l.slBasis, value: Number(l.slVal) } : null,
       target: l.tgtOn ? { basis: l.tgtBasis, value: Number(l.tgtVal) } : null,
@@ -89,141 +63,105 @@ function buildStrategy(s) {
     },
     re_entry: l.reOn ? { max: Number(l.reMax), fresh: l.reFresh } : null,
   }));
-  const overall =
-    s.ovSlOn || s.ovTgtOn
-      ? {
-          sl: s.ovSlOn ? { basis: s.ovBasis, value: Number(s.ovSlVal) } : null,
-          target: s.ovTgtOn ? { basis: s.ovBasis, value: Number(s.ovTgtVal) } : null,
-        }
-      : null;
+  const overall = (s.ovSlOn || s.ovTgtOn) ? {
+    sl: s.ovSlOn ? { basis: s.ovBasis, value: Number(s.ovSlVal) } : null,
+    target: s.ovTgtOn ? { basis: s.ovBasis, value: Number(s.ovTgtVal) } : null,
+  } : null;
   const days = s.weekdays.filter((d) => d.on).map((d) => d.n);
   const filter = days.length && days.length < 5 ? { weekdays: days, allow_dates: [], block_dates: [] } : null;
-  return {
-    symbol: s.symbol,
-    lot_size: Number(s.lotSize),
-    slippage_pct: Number(s.slippage),
-    overall,
-    filter,
-    legs,
-  };
+  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, legs };
 }
 
-// ---- small inputs ----------------------------------------------------------
-const Field = ({ label, children }) => (
-  <label className="fld"><span>{label}</span>{children}</label>
+const Seg = ({ value, onChange, options, cls2 = "" }) => (
+  <div className={"seg " + cls2}>
+    {options.map(([v, t]) => (
+      <button key={v} className={(value === v ? "on " : "") + (cls2 && v.toLowerCase())} onClick={() => onChange(v)}>{t}</button>
+    ))}
+  </div>
 );
-
-function StrikeCell({ leg, set }) {
-  const m = leg.strikeMode;
-  return (
-    <div className="strike">
-      <select value={m} onChange={(e) => set({ strikeMode: e.target.value })}>
-        {STRIKE_MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
-      </select>
-      {(m === "Otm" || m === "Itm") && (
-        <input type="number" min="0" value={leg.sVal} onChange={(e) => set({ sVal: e.target.value })} title="strikes" />
-      )}
-      {m === "PctOfAtm" && (
-        <>
-          <input type="number" step="0.5" value={leg.sVal} onChange={(e) => set({ sVal: e.target.value })} title="%" />
-          <select value={leg.sDir} onChange={(e) => set({ sDir: e.target.value })}>
-            <option value={1}>+</option><option value={-1}>−</option>
-          </select>
-        </>
-      )}
-      {(m === "ClosestPremium" || m === "PremiumGte" || m === "PremiumLte" || m === "AtmStraddlePremPct") && (
-        <input type="number" step="1" value={leg.sVal} onChange={(e) => set({ sVal: e.target.value })} title="₹ / %" />
-      )}
-      {m === "PremiumRange" && (
-        <>
-          <input type="number" value={leg.sLow} onChange={(e) => set({ sLow: e.target.value })} title="low" />
-          <input type="number" value={leg.sHigh} onChange={(e) => set({ sHigh: e.target.value })} title="high" />
-        </>
-      )}
-      {m === "StraddleWidth" && (
-        <>
-          <input type="number" step="0.1" value={leg.sMult} onChange={(e) => set({ sMult: e.target.value })} title="× straddle" />
-          <select value={leg.sDir} onChange={(e) => set({ sDir: e.target.value })}>
-            <option value={1}>+</option><option value={-1}>−</option>
-          </select>
-        </>
-      )}
-    </div>
-  );
-}
-
-function LegRow({ leg, idx, set, remove }) {
-  const u = (patch) => set(idx, patch);
-  return (
-    <div className="leg">
-      <div className="leg-top">
-        <button className={"bs " + (leg.side === "Buy" ? "buy" : "sell")} onClick={() => u({ side: leg.side === "Buy" ? "Sell" : "Buy" })}>
-          {leg.side === "Buy" ? "BUY" : "SELL"}
-        </button>
-        <input className="lots" type="number" min="1" value={leg.lots} onChange={(e) => u({ lots: e.target.value })} title="lots" />
-        <div className="seg">
-          <button className={leg.opt === "Ce" ? "on" : ""} onClick={() => u({ opt: "Ce" })}>CE</button>
-          <button className={leg.opt === "Pe" ? "on" : ""} onClick={() => u({ opt: "Pe" })}>PE</button>
-        </div>
-        <select value={leg.expiry} onChange={(e) => u({ expiry: e.target.value })}>
-          {EXPIRIES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
-        </select>
-        <StrikeCell leg={leg} set={u} />
-        <button className="rm" onClick={() => remove(idx)} title="remove leg">✕</button>
-      </div>
-      <div className="leg-opts">
-        <label className={leg.slOn ? "chip on" : "chip"}>
-          <input type="checkbox" checked={leg.slOn} onChange={(e) => u({ slOn: e.target.checked })} /> SL
-          {leg.slOn && (<><input type="number" value={leg.slVal} onChange={(e) => u({ slVal: e.target.value })} /><Basis v={leg.slBasis} on={(x) => u({ slBasis: x })} /></>)}
-        </label>
-        <label className={leg.tgtOn ? "chip on" : "chip"}>
-          <input type="checkbox" checked={leg.tgtOn} onChange={(e) => u({ tgtOn: e.target.checked })} /> Target
-          {leg.tgtOn && (<><input type="number" value={leg.tgtVal} onChange={(e) => u({ tgtVal: e.target.value })} /><Basis v={leg.tgtBasis} on={(x) => u({ tgtBasis: x })} /></>)}
-        </label>
-        <label className={leg.trOn ? "chip on" : "chip"}>
-          <input type="checkbox" checked={leg.trOn} onChange={(e) => u({ trOn: e.target.checked })} /> Trail
-          {leg.trOn && (<>
-            <input type="number" value={leg.trTrigger} onChange={(e) => u({ trTrigger: e.target.value })} title="trigger" />
-            <input type="number" value={leg.trTrail} onChange={(e) => u({ trTrail: e.target.value })} title="trail" />
-            <Basis v={leg.trBasis} on={(x) => u({ trBasis: x })} />
-          </>)}
-        </label>
-        <label className={leg.reOn ? "chip on" : "chip"}>
-          <input type="checkbox" checked={leg.reOn} onChange={(e) => u({ reOn: e.target.checked })} /> Re-entry
-          {leg.reOn && (<>
-            <input type="number" min="1" value={leg.reMax} onChange={(e) => u({ reMax: e.target.value })} title="max" />
-            <select value={leg.reFresh ? "1" : "0"} onChange={(e) => u({ reFresh: e.target.value === "1" })}>
-              <option value="1">fresh</option><option value="0">fixed</option>
-            </select>
-          </>)}
-        </label>
-      </div>
-    </div>
-  );
-}
-
-const Basis = ({ v, on }) => (
+const Toggle = ({ on, set, label }) => (
+  <span className={"tog " + (on ? "on" : "")} onClick={() => set(!on)}>
+    <span className="sw" /> {label}
+  </span>
+);
+const Basis = ({ v, on, pts = true }) => (
   <select value={v} onChange={(e) => on(e.target.value)}>
-    <option value="Pct">%</option><option value="Points">pts</option>
+    <option value="Pct">%</option>{pts && <option value="Points">pts</option>}
   </select>
 );
 
-// ---- main app --------------------------------------------------------------
+function StrikeCriteria({ leg, u }) {
+  return (
+    <div className="row" style={{ alignItems: "center", gap: 8 }}>
+      <select value={leg.criteria} onChange={(e) => u({ criteria: e.target.value })} style={{ width: 180 }}>
+        {CRITERIA.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+      </select>
+      {leg.criteria === "strike_type" && (
+        <select value={leg.strikeType} onChange={(e) => u({ strikeType: e.target.value })}>
+          {STRIKE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+      )}
+      {(leg.criteria === "closest_premium" || leg.criteria === "premium_gte" || leg.criteria === "premium_lte") && (
+        <input type="number" value={leg.premium} onChange={(e) => u({ premium: e.target.value })} title="₹ premium" />
+      )}
+      {leg.criteria === "premium_range" && (<>
+        <input type="number" value={leg.lower} onChange={(e) => u({ lower: e.target.value })} title="lower" />
+        <input type="number" value={leg.upper} onChange={(e) => u({ upper: e.target.value })} title="upper" />
+      </>)}
+      {leg.criteria === "straddle_width" && (<>
+        <Seg value={String(leg.dir)} onChange={(v) => u({ dir: Number(v) })} options={[["1", "+"], ["-1", "−"]]} />
+        <input type="number" step="0.1" value={leg.mult} onChange={(e) => u({ mult: e.target.value })} title="× straddle" />
+      </>)}
+      {leg.criteria === "pct_of_atm" && (<>
+        <Seg value={String(leg.dir)} onChange={(v) => u({ dir: Number(v) })} options={[["1", "+"], ["-1", "−"]]} />
+        <input type="number" step="0.5" value={leg.pct} onChange={(e) => u({ pct: e.target.value })} title="% of ATM" />
+      </>)}
+      {leg.criteria === "atm_straddle_prem_pct" && (
+        <input type="number" value={leg.pct} onChange={(e) => u({ pct: e.target.value })} title="% of straddle" />
+      )}
+    </div>
+  );
+}
+
+function LegCard({ leg, idx, set, remove }) {
+  const u = (p) => set(idx, p);
+  return (
+    <div className="leg-card">
+      <div className="lc-head">
+        <span className="leg-badge"><span className="n">{idx + 1}</span>{leg.side.toUpperCase()} {leg.opt === "Ce" ? "CALL" : "PUT"} · {leg.expiry}</span>
+        <button className="rm" onClick={() => remove(idx)}><Trash2 size={14} /></button>
+      </div>
+      <div className="lc-body">
+        <div className="lc-row">
+          <Seg cls2="bs" value={leg.side} onChange={(v) => u({ side: v })} options={[["Buy", "BUY"], ["Sell", "SELL"]]} />
+          <div className="fld"><span className="field-label">Lots</span><input type="number" min="1" value={leg.lots} onChange={(e) => u({ lots: e.target.value })} style={{ width: 60 }} /></div>
+          <div className="fld"><span className="field-label">Option</span><Seg value={leg.opt} onChange={(v) => u({ opt: v })} options={[["Ce", "Call"], ["Pe", "Put"]]} /></div>
+          <div className="fld"><span className="field-label">Expiry</span>
+            <select value={leg.expiry} onChange={(e) => u({ expiry: e.target.value })}>{EXPIRIES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>
+          </div>
+          <div className="fld"><span className="field-label">Strike Criteria</span><StrikeCriteria leg={leg} u={u} /></div>
+        </div>
+        <div className="lc-adv">
+          <div className="lc-advrow">
+            <Toggle on={leg.tgtOn} set={(v) => u({ tgtOn: v })} label="Target Profit" />
+            {leg.tgtOn && <span className="sub-inline"><Basis v={leg.tgtBasis} on={(x) => u({ tgtBasis: x })} /><input type="number" value={leg.tgtVal} onChange={(e) => u({ tgtVal: e.target.value })} /></span>}
+            <Toggle on={leg.slOn} set={(v) => u({ slOn: v })} label="Stop Loss" />
+            {leg.slOn && <span className="sub-inline"><Basis v={leg.slBasis} on={(x) => u({ slBasis: x })} /><input type="number" value={leg.slVal} onChange={(e) => u({ slVal: e.target.value })} /></span>}
+            <Toggle on={leg.trOn} set={(v) => u({ trOn: v })} label="Trail SL" />
+            {leg.trOn && <span className="sub-inline"><Basis v={leg.trBasis} on={(x) => u({ trBasis: x })} /><input type="number" value={leg.trTrigger} onChange={(e) => u({ trTrigger: e.target.value })} title="trigger" /><input type="number" value={leg.trTrail} onChange={(e) => u({ trTrail: e.target.value })} title="move" /></span>}
+            <Toggle on={leg.reOn} set={(v) => u({ reOn: v })} label="Re-entry on SL" />
+            {leg.reOn && <span className="sub-inline"><input type="number" min="1" value={leg.reMax} onChange={(e) => u({ reMax: e.target.value })} title="count" /><select value={leg.reFresh ? "1" : "0"} onChange={(e) => u({ reFresh: e.target.value === "1" })}><option value="1">fresh</option><option value="0">fixed</option></select></span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const DEFAULT = {
-  symbol: "NIFTY",
-  lotSize: 75,
-  slippage: 0,
-  fromDate: "2025-01-01",
-  toDate: "2026-02-06",
-  entryDte: 1,
-  exitDte: 0,
-  entryTime: "09:20",
-  exitTime: "15:15",
-  weekdays: [
-    { n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true },
-    { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true },
-    { n: 5, label: "Fri", on: true },
-  ],
+  symbol: "NIFTY", lotSize: 75, slippage: 0, fromDate: "2025-01-01", toDate: "2026-02-06",
+  entryDte: 1, exitDte: 0, entryTime: "09:20", exitTime: "15:15",
+  weekdays: [{ n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true }, { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true }, { n: 5, label: "Fri", on: true }],
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "MIDCPNIFTY", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   legs: [newLeg("Ce", "Sell"), newLeg("Pe", "Sell")],
@@ -235,176 +173,178 @@ export default function App() {
   const [overlay, setOverlay] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
-  const u = (patch) => setS((p) => ({ ...p, ...patch }));
-  const setLeg = (i, patch) => setS((p) => ({ ...p, legs: p.legs.map((l, j) => (j === i ? { ...l, ...patch } : l)) }));
-  const addLeg = () => setS((p) => ({ ...p, legs: [...p.legs, newLeg()] }));
-  const rmLeg = (i) => setS((p) => ({ ...p, legs: p.legs.filter((_, j) => j !== i) }));
-  const toggleDay = (n) => setS((p) => ({ ...p, weekdays: p.weekdays.map((d) => (d.n === n ? { ...d, on: !d.on } : d)) }));
+  const [dark, setDark] = useState(() => localStorage.getItem("ia-theme") === "dark");
+
+  useEffect(() => {
+    document.body.classList.toggle("dark", dark);
+    localStorage.setItem("ia-theme", dark ? "dark" : "light");
+  }, [dark]);
+
+  const u = (p) => setS((x) => ({ ...x, ...p }));
+  const setLeg = (i, p) => setS((x) => ({ ...x, legs: x.legs.map((l, j) => (j === i ? { ...l, ...p } : l)) }));
+  const addLeg = () => setS((x) => ({ ...x, legs: [...x.legs, newLeg()] }));
+  const rmLeg = (i) => setS((x) => ({ ...x, legs: x.legs.filter((_, j) => j !== i) }));
+  const toggleDay = (n) => setS((x) => ({ ...x, weekdays: x.weekdays.map((d) => (d.n === n ? { ...d, on: !d.on } : d)) }));
 
   async function run() {
     setBusy(true); setErr(null); setRes(null); setOverlay(null);
     try {
-      const strategy = buildStrategy(s);
-      const body = { strategy, from: s.fromDate, to: s.toDate };
+      const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
       if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost) };
-      const r = await fetch("/backtest", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const r = await fetch("/backtest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const data = await r.json();
-      setRes(data);
-      setOverlay(data.overlay || null);
+      setRes(data); setOverlay(data.overlay || null);
     } catch (e) { setErr(String(e.message || e)); }
     setBusy(false);
   }
 
   const sm = res?.summary;
+  const equity = res ? res.trades.map((t) => ({ x: t.entry, cum: t.cumulative })) : [];
+  const ddData = res ? res.trades.map((t) => ({ x: t.entry, dd: t.dd_pct })) : [];
+
   return (
     <>
-      <header>
-        <h1>Intraday Algo</h1>
-        <span className="tag">1-min backtester + optimizer · live data {s.symbol}</span>
-      </header>
-
-      <div className="builder">
-        {/* settings bar */}
-        <div className="bar">
-          <Field label="Index">
-            <select value={s.symbol} onChange={(e) => u({ symbol: e.target.value })}>
-              {INDEXES.map((x) => <option key={x} value={x}>{x}</option>)}
-            </select>
-          </Field>
-          <Field label="Lot size"><input type="number" value={s.lotSize} onChange={(e) => u({ lotSize: e.target.value })} /></Field>
-          <Field label="Slippage %"><input type="number" step="0.1" value={s.slippage} onChange={(e) => u({ slippage: e.target.value })} /></Field>
-          <Field label="From"><input value={s.fromDate} onChange={(e) => u({ fromDate: e.target.value })} /></Field>
-          <Field label="To"><input value={s.toDate} onChange={(e) => u({ toDate: e.target.value })} /></Field>
-        </div>
-
-        {/* entry / exit */}
-        <div className="bar">
-          <Field label="Entry: days before expiry"><input type="number" value={s.entryDte} onChange={(e) => u({ entryDte: e.target.value })} /></Field>
-          <Field label="Entry time"><input type="time" value={s.entryTime} onChange={(e) => u({ entryTime: e.target.value })} /></Field>
-          <Field label="Exit: days before expiry"><input type="number" value={s.exitDte} onChange={(e) => u({ exitDte: e.target.value })} /></Field>
-          <Field label="Exit time"><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></Field>
-          <Field label="Trade on">
-            <div className="days">
-              {s.weekdays.map((d) => (
-                <button key={d.n} className={d.on ? "on" : ""} onClick={() => toggleDay(d.n)}>{d.label}</button>
-              ))}
-            </div>
-          </Field>
-        </div>
-
-        {/* legs */}
-        <div className="legs-head">
-          <h3>Legs</h3>
-          <button className="add" onClick={addLeg}>+ Add leg</button>
-        </div>
-        {s.legs.map((l, i) => <LegRow key={i} leg={l} idx={i} set={setLeg} remove={rmLeg} />)}
-
-        {/* overall + midcap */}
-        <div className="bar wrap">
-          <label className={s.ovSlOn ? "chip on" : "chip"}>
-            <input type="checkbox" checked={s.ovSlOn} onChange={(e) => u({ ovSlOn: e.target.checked })} /> Overall SL
-            {s.ovSlOn && <input type="number" value={s.ovSlVal} onChange={(e) => u({ ovSlVal: e.target.value })} />}
-          </label>
-          <label className={s.ovTgtOn ? "chip on" : "chip"}>
-            <input type="checkbox" checked={s.ovTgtOn} onChange={(e) => u({ ovTgtOn: e.target.checked })} /> Overall Target
-            {s.ovTgtOn && <input type="number" value={s.ovTgtVal} onChange={(e) => u({ ovTgtVal: e.target.value })} />}
-          </label>
-          {(s.ovSlOn || s.ovTgtOn) && (
-            <select value={s.ovBasis} onChange={(e) => u({ ovBasis: e.target.value })}>
-              <option value="PremiumPct">% of premium</option>
-              <option value="Amount">₹ MTM</option>
-            </select>
-          )}
-        </div>
-
-        <div className="bar wrap">
-          <label className={s.mcOn ? "chip on" : "chip"}>
-            <input type="checkbox" checked={s.mcOn} onChange={(e) => u({ mcOn: e.target.checked })} /> NIFTY+Midcap overlay
-          </label>
-          {s.mcOn && (
-            <>
-              <select value={s.mcMode} onChange={(e) => u({ mcMode: e.target.value })}>
-                <option value="spot">spot</option><option value="hypothetical">hypothetical</option>
-              </select>
-              <select value={s.mcPos} onChange={(e) => u({ mcPos: e.target.value })}>
-                <option value="Sell">SELL</option><option value="Buy">BUY</option>
-              </select>
-              <Field label="cost %/mo"><input type="number" step="0.1" value={s.mcCost} onChange={(e) => u({ mcCost: e.target.value })} /></Field>
-            </>
-          )}
-        </div>
-
-        <div className="runbar">
-          <button className="run" onClick={run} disabled={busy}>{busy ? "Running…" : "▶ Run Backtest"}</button>
-          {err && <span className="err">{err}</span>}
+      <div className="hdr">
+        <span className="brand"><span className="dot" /> Intraday Algo</span>
+        <span className="sub">1-minute backtester + optimizer</span>
+        <div className="right">
+          <button className="icon-btn" onClick={() => setDark((d) => !d)}>{dark ? <Sun size={14} /> : <Moon size={14} />}{dark ? "Light" : "Dark"}</button>
         </div>
       </div>
 
-      {/* results */}
+      <div className="strip">
+        {INDEXES.map((x) => <button key={x} className={"sym " + (s.symbol === x ? "on" : "")} onClick={() => u({ symbol: x })}>{x}</button>)}
+      </div>
+
+      <div className="grid">
+        {/* LEFT: configuration */}
+        <div>
+          <div className="card">
+            <div className="section-heading">Configuration</div>
+            <div className="row">
+              <div className="fld"><span className="field-label">Lot size</span><input type="number" value={s.lotSize} onChange={(e) => u({ lotSize: e.target.value })} /></div>
+              <div className="fld"><span className="field-label">Slippage %</span><input type="number" step="0.1" value={s.slippage} onChange={(e) => u({ slippage: e.target.value })} /></div>
+              <div className="fld"><span className="field-label">From</span><input value={s.fromDate} onChange={(e) => u({ fromDate: e.target.value })} style={{ width: 110 }} /></div>
+              <div className="fld"><span className="field-label">To</span><input value={s.toDate} onChange={(e) => u({ toDate: e.target.value })} style={{ width: 110 }} /></div>
+            </div>
+            <div className="row" style={{ marginTop: 12 }}>
+              <div className="fld"><span className="field-label">Entry: days before expiry</span><input type="number" value={s.entryDte} onChange={(e) => u({ entryDte: e.target.value })} /></div>
+              <div className="fld"><span className="field-label"><Clock size={11} /> Entry Time</span><input type="time" value={s.entryTime} onChange={(e) => u({ entryTime: e.target.value })} /></div>
+              <div className="fld"><span className="field-label">Exit: days before expiry</span><input type="number" value={s.exitDte} onChange={(e) => u({ exitDte: e.target.value })} /></div>
+              <div className="fld"><span className="field-label"><Clock size={11} /> Square-off Time</span><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></div>
+            </div>
+            <div className="row" style={{ marginTop: 12 }}>
+              <div className="fld"><span className="field-label">Trade on</span>
+                <div className="seg">{s.weekdays.map((d) => <button key={d.n} className={d.on ? "on" : ""} onClick={() => toggleDay(d.n)}>{d.label}</button>)}</div>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="section-heading">Overall Settings</div>
+            <div className="lc-advrow">
+              <Toggle on={s.ovSlOn} set={(v) => u({ ovSlOn: v })} label="Overall Stop Loss" />
+              {s.ovSlOn && <span className="sub-inline"><input type="number" value={s.ovSlVal} onChange={(e) => u({ ovSlVal: e.target.value })} /></span>}
+              <Toggle on={s.ovTgtOn} set={(v) => u({ ovTgtOn: v })} label="Overall Target" />
+              {s.ovTgtOn && <span className="sub-inline"><input type="number" value={s.ovTgtVal} onChange={(e) => u({ ovTgtVal: e.target.value })} /></span>}
+            </div>
+            {(s.ovSlOn || s.ovTgtOn) && (
+              <div style={{ marginTop: 10 }}>
+                <select value={s.ovBasis} onChange={(e) => u({ ovBasis: e.target.value })}>
+                  <option value="PremiumPct">% of Premium</option><option value="Amount">₹ Max Loss / Profit</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="card">
+            <div className="section-heading">NIFTY + Midcap Overlay</div>
+            <div className="lc-advrow">
+              <Toggle on={s.mcOn} set={(v) => u({ mcOn: v })} label="Enable overlay" />
+              {s.mcOn && (<span className="sub-inline">
+                <Seg value={s.mcMode} onChange={(v) => u({ mcMode: v })} options={[["spot", "Spot"], ["hypothetical", "Hypothetical"]]} />
+                <Seg value={s.mcPos} onChange={(v) => u({ mcPos: v })} options={[["Sell", "SELL"], ["Buy", "BUY"]]} />
+                <input type="number" step="0.1" value={s.mcCost} onChange={(e) => u({ mcCost: e.target.value })} title="cost %/mo" />
+              </span>)}
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT: legs */}
+        <div>
+          <div className="legs-head">
+            <h3>Legs ({s.legs.length}/12)</h3>
+            <button className="add" onClick={addLeg} disabled={s.legs.length >= 12}><Plus size={14} /> Add Leg</button>
+          </div>
+          {s.legs.map((l, i) => <LegCard key={i} leg={l} idx={i} set={setLeg} remove={rmLeg} />)}
+        </div>
+      </div>
+
+      <div className="runbar">
+        <button className="run-btn" onClick={run} disabled={busy || !s.legs.length}><Play size={15} /> {busy ? "Running…" : "Run Backtest"}</button>
+        {err && <span className="err">{err}</span>}
+      </div>
+
       {sm && (
         <div className="results">
-          <div className="cards">
-            <Card k="Total P&L" v={"₹" + num(sm.total_pnl_rupees)} c={cls(sm.total_pnl_rupees)} />
-            <Card k="NAV %" v={num(sm.total_pnl_pct) + "%"} c={cls(sm.total_pnl_pct)} />
-            <Card k="Trades" v={sm.trades} />
-            <Card k="Win %" v={num(sm.win_pct, 1) + "%"} />
-            <Card k="Max DD %" v={num(sm.max_dd_pct) + "%"} c="neg" />
-            <Card k="Live DD %" v={num(sm.live_dd_max) + "%"} c="neg" />
-            <Card k="CAGR %" v={num(sm.cagr) + "%"} c={cls(sm.cagr)} />
-            <Card k="CAR/MDD" v={num(sm.car_mdd)} />
+          <div className="kpis">
+            <Tile k="Total P&L" v={"₹" + num(sm.total_pnl_rupees)} c={cls(sm.total_pnl_rupees)} />
+            <Tile k="NAV %" v={num(sm.total_pnl_pct) + "%"} c={cls(sm.total_pnl_pct)} />
+            <Tile k="Trades" v={sm.trades} />
+            <Tile k="Win Rate" v={num(sm.win_pct, 1) + "%"} c={sm.win_pct >= 50 ? "pos" : "neg"} />
+            <Tile k="Max DD" v={num(sm.max_dd_pct) + "%"} c="neg" />
+            <Tile k="CAGR" v={num(sm.cagr) + "%"} c={cls(sm.cagr)} />
           </div>
-          <table>
-            <thead><tr><th>Entry</th><th>Exit</th><th>P&L %</th><th>₹ P&L</th><th>Cum</th><th>DD %</th><th>Final MAE</th><th>Live DD</th></tr></thead>
-            <tbody>
-              {res.trades.map((t) => (
-                <tr key={t.trade_id}>
-                  <td>{t.entry}</td><td>{t.exit}</td>
-                  <td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td>
-                  <td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td>
-                  <td>{num(t.cumulative)}</td>
-                  <td className="neg">{num(t.dd_pct)}%</td>
-                  <td className="neg">{num(t.final_mae)}%</td>
-                  <td className="neg">{num(t.live_dd)}%</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+
+          <div className="chart-panel">
+            <h4>Equity Curve (NAV)</h4>
+            <ResponsiveContainer width="100%" height={240}>
+              <AreaChart data={equity} margin={{ left: 6, right: 6, top: 6 }}>
+                <defs><linearGradient id="eq" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#2563eb" stopOpacity={0.5} /><stop offset="100%" stopColor="#2563eb" stopOpacity={0} /></linearGradient></defs>
+                <XAxis dataKey="x" hide /><YAxis width={48} tick={{ fontSize: 10, fill: "#8099b8" }} domain={["auto", "auto"]} />
+                <Tooltip contentStyle={{ fontSize: 12 }} /><ReferenceLine y={100} stroke="#8099b8" strokeDasharray="3 3" />
+                <Area type="monotone" dataKey="cum" stroke="#2563eb" fill="url(#eq)" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="chart-panel">
+            <h4>Drawdown %</h4>
+            <ResponsiveContainer width="100%" height={170}>
+              <AreaChart data={ddData} margin={{ left: 6, right: 6, top: 6 }}>
+                <defs><linearGradient id="dd" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#e11d48" stopOpacity={0.4} /><stop offset="100%" stopColor="#e11d48" stopOpacity={0} /></linearGradient></defs>
+                <XAxis dataKey="x" hide /><YAxis width={48} tick={{ fontSize: 10, fill: "#8099b8" }} />
+                <Tooltip contentStyle={{ fontSize: 12 }} />
+                <Area type="monotone" dataKey="dd" stroke="#e11d48" fill="url(#dd)" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
 
           {overlay && (
-            <div className="overlay-box">
-              <h3>NIFTY + Midcap combined overlay</h3>
-              <div className="cards">
-                <Card k="Combined %" v={num(overlay.combined_total_pct) + "%"} c={cls(overlay.combined_total_pct)} />
-                <Card k="Combined Max DD" v={num(overlay.combined_max_dd_pct) + "%"} c="neg" />
-                <Card k="Combined Live DD" v={num(overlay.combined_live_dd_max) + "%"} c="neg" />
+            <div className="chart-panel overlay-box">
+              <h4>NIFTY + Midcap Combined Overlay — {num(overlay.combined_total_pct)}% (maxDD {num(overlay.combined_max_dd_pct)}%, liveDD {num(overlay.combined_live_dd_max)}%)</h4>
+              <div className="tbl-wrap">
+                <table><thead><tr><th>Entry</th><th>NIFTY %</th><th>Midcap %</th><th>Combined %</th><th>Comb Cum</th><th>Comb Live DD</th></tr></thead>
+                  <tbody>{overlay.trades.map((c, i) => (
+                    <tr key={i}><td>{c.entry}</td><td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td><td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td><td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td><td>{num(c.combined_cumulative)}</td><td className="neg">{num(c.combined_live_dd)}%</td></tr>
+                  ))}</tbody></table>
               </div>
-              <table>
-                <thead><tr><th>Entry</th><th>NIFTY %</th><th>Midcap %</th><th>Combined %</th><th>Comb Cum</th><th>Comb Live DD</th></tr></thead>
-                <tbody>
-                  {overlay.trades.map((c, i) => (
-                    <tr key={i}>
-                      <td>{c.entry}</td>
-                      <td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td>
-                      <td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td>
-                      <td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td>
-                      <td>{num(c.combined_cumulative)}</td>
-                      <td className="neg">{num(c.combined_live_dd)}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
           )}
+
+          <div className="tbl-wrap">
+            <table>
+              <thead><tr><th>Entry</th><th>Exit</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
+              <tbody>{res.trades.map((t) => (
+                <tr key={t.trade_id}><td>{t.entry}</td><td>{t.exit}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
         </div>
       )}
     </>
   );
 }
 
-const Card = ({ k, v, c }) => (
-  <div className="card"><div className="k">{k}</div><div className={"v " + (c || "")}>{v}</div></div>
-);
+const Tile = ({ k, v, c }) => (<div className="stat-tile"><div className="k">{k}</div><div className={"v " + (c || "")}>{v}</div></div>);
