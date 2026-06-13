@@ -28,11 +28,15 @@ fn reason_str(r: ExitReason) -> &'static str {
     }
 }
 
+/// Gap (days) above which a new patch starts in the patch-wise sheet.
+const PATCH_GAP_DAYS: i64 = 7;
+
 /// Build the workbook in memory and return the .xlsx bytes.
 pub fn workbook_bytes(symbol: &str, rows: &[TradeLegRow], analysis: &Analysis) -> Result<Vec<u8>> {
     let mut wb = Workbook::new();
     write_trade_sheet(&mut wb, symbol, rows, analysis)?;
     write_summary_sheet(&mut wb, symbol, analysis)?;
+    write_patch_sheet(&mut wb, analysis)?;
     Ok(wb.save_to_buffer()?)
 }
 
@@ -46,7 +50,50 @@ pub fn write_workbook(
     let mut wb = Workbook::new();
     write_trade_sheet(&mut wb, symbol, rows, analysis)?;
     write_summary_sheet(&mut wb, symbol, analysis)?;
+    write_patch_sheet(&mut wb, analysis)?;
     wb.save(path)?;
+    Ok(())
+}
+
+/// Patch-wise sheet: gap-split patches, each NAV re-based to 100 (first-trade
+/// peak = 100), as stacked blocks.
+fn write_patch_sheet(wb: &mut Workbook, analysis: &Analysis) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Patch-wise")?;
+    let hdr = Format::new().set_bold();
+    let pct = Format::new().set_num_format("0.00");
+    let money = Format::new().set_num_format("#,##0.00");
+
+    let patches = iengine::patches(&analysis.trades, PATCH_GAP_DAYS);
+    let mut r = 0u32;
+    for p in &patches {
+        ws.write_string_with_format(
+            r,
+            0,
+            &format!(
+                "Patch {} — {} to {}   return {:.2}%   maxDD {:.2}%",
+                p.index, p.start, p.end, p.ret_pct, p.max_dd_pct
+            ),
+            &hdr,
+        )?;
+        r += 1;
+        for (c, h) in ["Trade", "Entry", "Exit", "P&L %", "Cumulative", "Peak", "% DD", "Live DD %"].iter().enumerate() {
+            ws.write_string_with_format(r, c as u16, *h, &hdr)?;
+        }
+        r += 1;
+        for t in &p.trades {
+            ws.write_number(r, 0, t.trade_id as f64)?;
+            ws.write_string(r, 1, &t.entry_date.to_string())?;
+            ws.write_string(r, 2, &t.exit_date.to_string())?;
+            ws.write_number_with_format(r, 3, t.pnl_pct, &pct)?;
+            ws.write_number_with_format(r, 4, t.cumulative, &money)?;
+            ws.write_number_with_format(r, 5, t.peak, &money)?;
+            ws.write_number_with_format(r, 6, t.dd_pct, &pct)?;
+            ws.write_number_with_format(r, 7, t.live_dd, &pct)?;
+            r += 1;
+        }
+        r += 1; // blank row between patches
+    }
     Ok(())
 }
 

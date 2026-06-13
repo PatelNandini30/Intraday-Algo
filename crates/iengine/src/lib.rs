@@ -12,7 +12,7 @@ pub mod analytics;
 pub mod engine;
 pub mod strategy;
 
-pub use analytics::{analyze, Analysis, Summary, TradeAnalytics};
+pub use analytics::{analyze, patches, Analysis, Patch, PatchTrade, Summary, TradeAnalytics};
 pub use engine::{run_backtest, BacktestResult, ExitReason, TradeLegRow};
 pub use strategy::{
     EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, StopBasis,

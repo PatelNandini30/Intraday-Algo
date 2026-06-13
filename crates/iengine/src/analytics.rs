@@ -52,6 +52,86 @@ pub struct Analysis {
     pub summary: Summary,
 }
 
+/// One trade inside a patch (NAV re-based to 100 at the patch start).
+#[derive(Debug, Clone)]
+pub struct PatchTrade {
+    pub trade_id: u32,
+    pub entry_date: NaiveDate,
+    pub exit_date: NaiveDate,
+    pub pnl_pct: f64,
+    pub cumulative: f64,
+    pub peak: f64,
+    pub dd_pct: f64,
+    pub live_dd: f64,
+}
+
+/// A contiguous run of trades (split where a date gap exceeds the threshold),
+/// with its NAV re-based to 100 and first-trade peak = 100 (EOD patch rule).
+#[derive(Debug, Clone)]
+pub struct Patch {
+    pub index: usize,
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    pub ret_pct: f64,
+    pub max_dd_pct: f64,
+    pub trades: Vec<PatchTrade>,
+}
+
+/// Split the (ordered) trades into gap-split patches; each patch's NAV restarts
+/// at 100 with Live-DD on the previous-trade peak (first trade peak = 100).
+pub fn patches(trades: &[TradeAnalytics], gap_days: i64) -> Vec<Patch> {
+    let mut out: Vec<Patch> = Vec::new();
+    let mut cur: Vec<PatchTrade> = Vec::new();
+    let mut prev_exit: Option<NaiveDate> = None;
+    let mut prev_cum: f64 = 100.0;
+    let mut prev_peak: f64 = 100.0;
+
+    let flush = |out: &mut Vec<Patch>, cur: &mut Vec<PatchTrade>| {
+        if cur.is_empty() {
+            return;
+        }
+        let max_dd = cur.iter().map(|t| t.dd_pct).fold(0.0, f64::min);
+        let ret = cur.last().unwrap().cumulative - 100.0;
+        out.push(Patch {
+            index: out.len() + 1,
+            start: cur.first().unwrap().entry_date,
+            end: cur.last().unwrap().exit_date,
+            ret_pct: ret,
+            max_dd_pct: max_dd,
+            trades: std::mem::take(cur),
+        });
+    };
+
+    for t in trades {
+        let gap = prev_exit.map(|p| (t.entry_date - p).num_days() > gap_days).unwrap_or(false);
+        if gap {
+            flush(&mut out, &mut cur);
+            prev_cum = 100.0;
+            prev_peak = 100.0;
+        }
+        let cumulative = prev_cum * (1.0 + t.pnl_pct / 100.0);
+        let peak = prev_peak.max(cumulative);
+        let dd_pct = if peak != 0.0 { (cumulative - peak) / peak * 100.0 } else { 0.0 };
+        let lowest_nav = prev_cum * (1.0 + t.final_mae / 100.0);
+        let live_dd = if prev_peak != 0.0 { (lowest_nav / prev_peak - 1.0) * 100.0 } else { 0.0 };
+        cur.push(PatchTrade {
+            trade_id: t.trade_id,
+            entry_date: t.entry_date,
+            exit_date: t.exit_date,
+            pnl_pct: t.pnl_pct,
+            cumulative,
+            peak,
+            dd_pct,
+            live_dd,
+        });
+        prev_cum = cumulative;
+        prev_peak = peak;
+        prev_exit = Some(t.exit_date);
+    }
+    flush(&mut out, &mut cur);
+    out
+}
+
 /// Bullish leg = profits when the underlying rises (CE buy / PE sell).
 fn is_bullish(opt: OptType, side: PosSide) -> bool {
     matches!((opt, side), (OptType::Ce, PosSide::Buy) | (OptType::Pe, PosSide::Sell))
