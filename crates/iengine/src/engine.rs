@@ -469,7 +469,7 @@ pub fn run_backtest(
                 let mut ok = true;
                 for (li, leg) in strat.legs.iter().enumerate() {
                     match price_leg(store, strat, leg, li as u32 + 1, trade_id, cycle) {
-                        Some(row) => rows.push(row),
+                        Some(mut rs) => rows.append(&mut rs),
                         None => {
                             ok = false;
                             break;
@@ -496,6 +496,47 @@ pub fn run_backtest(
     Ok(result)
 }
 
+/// Walk from `strike` toward the ATM strike until a contract with a bar at this
+/// minute exists (zero-contracts/illiquid shift). Returns the tradeable strike
+/// and its entry close, or `None` if nothing tradeable up to ATM.
+fn shift_to_tradeable(
+    snap: &SnapshotReader,
+    exp_days: i32,
+    bar: u16,
+    opt: OptType,
+    strike: i64,
+    spot_x100: i64,
+) -> Option<(i64, i64)> {
+    let strikes = snap.strikes_for(exp_days);
+    let si = strikes.iter().position(|s| *s == strike)?;
+    let ai = nearest_idx(strikes, spot_x100)?;
+    let step: i32 = if si <= ai { 1 } else { -1 };
+    let mut i = si as i32;
+    loop {
+        let s = strikes[i as usize];
+        if let Some(b) = snap.contract_bar(exp_days, s, opt, bar) {
+            return Some((s, b.close as i64));
+        }
+        if i == ai as i32 {
+            return None;
+        }
+        i += step;
+    }
+}
+
+/// Next trading minute after `(day, bar)` — rolls to the next day's first bar.
+fn next_minute(store: &DataStore, day: NaiveDate, bar: u16) -> Option<(NaiveDate, u16)> {
+    if (bar as usize) + 1 < BARS_PER_DAY as usize {
+        Some((day, bar + 1))
+    } else {
+        let days = store.trading().days();
+        let i = days.binary_search(&day).ok()?;
+        days.get(i + 1).map(|d| (*d, 0))
+    }
+}
+
+/// Price a leg, including re-entries after stop/target exits. Returns one row
+/// per (re)entry; analytics sum them into the trade.
 fn price_leg(
     store: &DataStore,
     strat: &Strategy,
@@ -503,34 +544,82 @@ fn price_leg(
     leg_id: u32,
     trade_id: u32,
     cycle: NaiveDate,
-) -> Option<TradeLegRow> {
+) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
-    // Per-leg traded expiry (handles NEXT_WEEKLY/MONTHLY relative to the cycle).
     let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
-    let entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
+    let exit_bar = leg.exit.bar()?;
+    let mut entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
+    let mut entry_bar = leg.entry.bar()?;
     if exit_day < entry_day {
         return None;
     }
-    let entry_bar = leg.entry.bar()?;
-    let exit_bar = leg.exit.bar()?;
 
+    let max_re = leg.re_entry.map(|r| r.max).unwrap_or(0);
+    let fresh = leg.re_entry.map(|r| r.fresh).unwrap_or(true);
+    let mut forced_strike: Option<i64> = None;
+    let mut used = 0u32;
+    let mut rows = Vec::new();
+
+    loop {
+        let row = price_one(
+            store, strat, leg, leg_id, trade_id, expiry, entry_day, entry_bar, exit_day, exit_bar,
+            if fresh { None } else { forced_strike },
+        )?;
+        forced_strike = Some(row.strike_x100);
+        let reason = row.exit_reason;
+        let ex_day = row.exit_date;
+        let ex_bar = row.exit_minute - idata::types::SESSION_START_MIN;
+        rows.push(row);
+
+        let is_stop = matches!(
+            reason,
+            ExitReason::StopLoss | ExitReason::Target | ExitReason::TrailingStop
+        );
+        if used < max_re && is_stop {
+            if let Some((nd, nb)) = next_minute(store, ex_day, ex_bar) {
+                if (nd, nb) <= (exit_day, exit_bar) {
+                    entry_day = nd;
+                    entry_bar = nb;
+                    used += 1;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    Some(rows)
+}
+
+/// Price one (re)entry of a leg between `entry_day/bar` and the scheduled
+/// `exit_day/bar`. `forced_strike` reuses a fixed strike (None = resolve fresh).
+#[allow(clippy::too_many_arguments)]
+fn price_one(
+    store: &DataStore,
+    strat: &Strategy,
+    leg: &Leg,
+    leg_id: u32,
+    trade_id: u32,
+    expiry: NaiveDate,
+    entry_day: NaiveDate,
+    entry_bar: u16,
+    exit_day: NaiveDate,
+    exit_bar: u16,
+    forced_strike: Option<i64>,
+) -> Option<TradeLegRow> {
     let entry_snap = store.day(entry_day)?;
     let exp_days = to_days(expiry);
-
     let entry_spot = entry_snap.spot_bar(entry_bar)?[3] as i64;
-    let strike = resolve_strike(
-        entry_snap.as_ref(),
-        exp_days,
-        entry_bar,
-        entry_spot,
-        leg.opt_type,
-        leg.strike,
-    )?;
-    let raw_entry = entry_snap.contract_bar(exp_days, strike, leg.opt_type, entry_bar)?.close as i64;
+
+    let want_strike = match forced_strike {
+        Some(s) => s,
+        None => resolve_strike(entry_snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike)?,
+    };
+    // Zero-contracts shift toward ATM if the chosen strike isn't tradeable.
+    let (strike, raw_entry) =
+        shift_to_tradeable(entry_snap.as_ref(), exp_days, entry_bar, leg.opt_type, want_strike, entry_spot)?;
     let entry_px = apply_slippage(raw_entry, leg.side, true, strat.slippage_pct);
 
-    // Scheduled-exit close (fallback when no stop fires).
     let scheduled_close = store
         .day(exit_day)
         .and_then(|s| s.contract_bar(exp_days, strike, leg.opt_type, exit_bar))
@@ -551,16 +640,8 @@ fn price_leg(
         .and_then(|s| s.spot_bar(outcome.bar))
         .map(|s| s[3] as i64)
         .unwrap_or(0);
-
-    // MAE/MFE (EOD convention): /entry_spot; SL adverse-cap on stop exits.
     let (mae_pct, mfe_pct) = compute_mae_mfe(
-        leg.side,
-        entry_px,
-        entry_spot,
-        outcome.max_high,
-        outcome.min_low,
-        exit_px,
-        outcome.reason,
+        leg.side, entry_px, entry_spot, outcome.max_high, outcome.min_low, exit_px, outcome.reason,
     );
 
     Some(TradeLegRow {
@@ -573,7 +654,7 @@ fn price_leg(
         side: leg.side,
         strike_x100: strike,
         qty: leg.lots as i64 * strat.lot_size,
-        entry_minute: leg.entry.minute_of_day,
+        entry_minute: idata::types::SESSION_START_MIN + entry_bar,
         exit_minute: idata::types::SESSION_START_MIN + outcome.bar,
         entry_spot_x100: entry_spot,
         exit_spot_x100: exit_spot,
@@ -842,6 +923,7 @@ mod tests {
             entry: TimingSpec { days_before_expiry: 1, minute_of_day: 9 * 60 + 27 },
             exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 },
             stop,
+            re_entry: None,
         }
     }
 
@@ -954,6 +1036,43 @@ mod tests {
         assert_eq!(r.exit_reason, ExitReason::TrailingStop);
         assert_eq!(r.raw_exit_x100, 7000); // best 60 + trail 10 = 70
         assert_eq!(r.net_pnl_x100, 3000); // 100 - 70
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn re_entry_after_sl_same_day() {
+        use crate::strategy::ReEntry;
+        let root = tmp_root("reentry");
+        let snap_dir = root.join("NIFTY/snapshots");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let day = d(2025, 1, 30);
+        let exp = to_days(day);
+        let mut x = DaySnapshotBuilder::new("NIFTY", to_days(day), BARS_PER_DAY, SESSION_START_MIN);
+        x.set_spot(1, 2_300_000, 2_300_000, 2_300_000, 2_300_000); // entry bar 1
+        x.set_spot(51, 2_300_000, 2_300_000, 2_300_000, 2_300_000); // re-entry bar
+        let ce = |o, h, l, c| Bar { open: o, high: h, low: l, close: c, volume: 1 };
+        x.set_contract(exp, 2_300_000, OptType::Ce, 1, ce(10000, 10000, 10000, 10000)); // entry 100
+        x.set_contract(exp, 2_300_000, OptType::Ce, 50, ce(12000, 16000, 11800, 15500)); // SL 150 hit
+        x.set_contract(exp, 2_300_000, OptType::Ce, 51, ce(10000, 10000, 10000, 10000)); // re-entry 100
+        x.set_contract(exp, 2_300_000, OptType::Ce, 360, ce(2100, 2200, 1900, 2000)); // sched 20
+        x.write(&snap_dir.join("2025-01-30.its2")).unwrap();
+        std::fs::write(root.join("NIFTY/expiries.json"), serde_json::to_vec(&serde_json::json!({"0":"2025-01-30"})).unwrap()).unwrap();
+        let store = DataStore::open(&root, "NIFTY").unwrap();
+
+        let leg = Leg {
+            opt_type: OptType::Ce, side: PosSide::Sell, lots: 1, expiry: ExpiryType::Weekly,
+            strike: StrikeMode::Atm,
+            entry: TimingSpec { days_before_expiry: 0, minute_of_day: 9 * 60 + 16 }, // bar 1
+            exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 }, // bar 360
+            stop: StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None },
+            re_entry: Some(ReEntry { max: 1, fresh: true }),
+        };
+        let res = run_backtest(&store, &strat(leg), d(2025, 1, 1), d(2025, 1, 31)).unwrap();
+        assert_eq!(res.rows.len(), 2); // original + 1 re-entry
+        assert_eq!(res.rows[0].exit_reason, ExitReason::StopLoss);
+        assert_eq!(res.rows[0].net_pnl_x100, -5000); // 100 - 150
+        assert_eq!(res.rows[1].exit_reason, ExitReason::Time);
+        assert_eq!(res.rows[1].net_pnl_x100, 8000); // 100 - 20
         let _ = std::fs::remove_dir_all(&root);
     }
 

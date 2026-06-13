@@ -90,6 +90,16 @@ pub struct StopSpec {
     pub trail: Option<TrailSpec>,
 }
 
+/// Re-entry after a stop/target exit: re-enter the same leg up to `max` times,
+/// before the scheduled exit. `fresh` re-resolves the strike at re-entry;
+/// otherwise the original strike is reused.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReEntry {
+    pub max: u32,
+    #[serde(default)]
+    pub fresh: bool,
+}
+
 /// One option leg.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Leg {
@@ -102,6 +112,8 @@ pub struct Leg {
     pub exit: TimingSpec,
     #[serde(default)]
     pub stop: StopSpec,
+    #[serde(default)]
+    pub re_entry: Option<ReEntry>,
 }
 
 /// Basis for an overall (portfolio) stop level.
