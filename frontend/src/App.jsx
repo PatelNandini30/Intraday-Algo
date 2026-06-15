@@ -99,7 +99,12 @@ function buildStrategy(s) {
     target: s.ovTgtOn ? { basis: s.ovBasis, value: Number(s.ovTgtVal) } : null,
   } : null;
   const fixed = s.fixedDates || [];
-  const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
+  const ranges = s.fixedRanges || [];
+  // When patches (ranges) are present they drive entry via `segments`; the
+  // allow-list must stay empty so it doesn't also gate the in-patch re-entries.
+  const filter = (fixed.length || ranges.length)
+    ? { weekdays: [], allow_dates: ranges.length ? [] : fixed, block_dates: [], segments: ranges }
+    : null;
   const spot_adjust = s.saOn ? {
     dir: s.saDir, basis: s.saBasis, value: Number(s.saVal), reentry: !!s.saReentry,
     max_reentries: (s.saReentry && s.saMaxRe !== "unlimited") ? Number(s.saMaxRe) : null,
@@ -233,6 +238,7 @@ const DEFAULT = {
   rollOn: false, rollStrike: "Fresh",
   squareOff: "Partial",
   fixedDates: [],
+  fixedRanges: [],
   legs: [newLeg("Ce", "Sell")],
 };
 
@@ -276,15 +282,28 @@ export default function App() {
     if (!f) return;
     const r = new FileReader();
     r.onload = () => {
-      const set = new Set();
-      String(r.result).split(/[\r\n,;\t ]+/).forEach((tok) => {
-        const t = tok.trim();
+      // Parse line-by-line. A line with TWO dates = a patch (date range / segment):
+      // take all trades inside, square off at patch end (FILTER END), no re-entry
+      // after. A line with ONE date = a single fixed-entry day (allow-list).
+      const norm = (t) => {
         let m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-        if (m) { set.add(t); return; }
+        if (m) return t;
         m = t.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
-        if (m) { set.add(`${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`); }
+        if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+        return null;
+      };
+      const singles = new Set();
+      const ranges = [];
+      String(r.result).split(/[\r\n]+/).forEach((line) => {
+        const ds = line.split(/[,;\t ]+/).map((x) => norm(x.trim())).filter(Boolean);
+        if (ds.length >= 2) {
+          const sorted = [...ds].sort();
+          ranges.push([sorted[0], sorted[sorted.length - 1]]);
+        } else if (ds.length === 1) {
+          singles.add(ds[0]);
+        }
       });
-      setS((x) => ({ ...x, fixedDates: [...set].sort() }));
+      setS((x) => ({ ...x, fixedDates: [...singles].sort(), fixedRanges: ranges }));
     };
     r.readAsText(f);
   }
@@ -411,9 +430,14 @@ export default function App() {
               <div className="fld"><span className="field-label">Fixed entry — CSV of dates</span>
                 <input type="file" accept=".csv,.txt" onChange={onFixedCsv} style={{ padding: "6px" }} />
               </div>
-              {s.fixedDates.length > 0 && (
+              {(s.fixedDates.length > 0 || s.fixedRanges.length > 0) && (
                 <div className="fld"><span className="field-label">Loaded</span>
-                  <span className="sub">{s.fixedDates.length} dates · <a style={{ cursor: "pointer", color: "var(--violet)" }} onClick={() => u({ fixedDates: [] })}>clear</a></span>
+                  <span className="sub">
+                    {s.fixedRanges.length > 0 && `${s.fixedRanges.length} patch${s.fixedRanges.length > 1 ? "es" : ""}`}
+                    {s.fixedRanges.length > 0 && s.fixedDates.length > 0 && " · "}
+                    {s.fixedDates.length > 0 && `${s.fixedDates.length} dates`}
+                    {" · "}<a style={{ cursor: "pointer", color: "var(--violet)" }} onClick={() => u({ fixedDates: [], fixedRanges: [] })}>clear</a>
+                  </span>
                 </div>
               )}
             </div>

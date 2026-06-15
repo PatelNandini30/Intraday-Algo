@@ -946,6 +946,7 @@ pub fn run_backtest_aux(
             };
             let mut ci = days.partition_point(|d| *d < lo);
             let mut guard = 0;
+            let mut prev_cycle: Option<NaiveDate> = None;
             while ci < days.len() && guard < 5000 {
                 guard += 1;
                 let current_entry = days[ci];
@@ -958,9 +959,22 @@ pub fn run_backtest_aux(
                         continue;
                     }
                 }
-                let cycle = match cal.all().iter().copied().filter(|e| *e >= current_entry).min() {
-                    Some(c) => c,
-                    None => break,
+                // Pick the cycle = nearest expiry on/after the entry day. On a re-entry
+                // that lands ON the just-traded expiry day, roll to the NEXT expiry
+                // instead of re-trading the expiring contract (algotest patch model:
+                // "exit on 6, re-enter on 6 INTO the next expiry").
+                let cycle = {
+                    let cand = cal.all().iter().copied().filter(|e| *e >= current_entry).min();
+                    match (cand, prev_cycle) {
+                        (Some(c), Some(pc)) if c <= pc => {
+                            match cal.all().iter().copied().filter(|e| *e > pc).min() {
+                                Some(c2) => c2,
+                                None => break,
+                            }
+                        }
+                        (Some(c), _) => c,
+                        (None, _) => break,
+                    }
                 };
                 let lead = match leg_traded_expiry(cal, cycle, l0.expiry) {
                     Some(e) => e,
@@ -982,6 +996,7 @@ pub fn run_backtest_aux(
                         continue;
                     }
                 };
+                prev_cycle = Some(cycle);
                 // leg[0]'s natural (DTE-scheduled) exit day drives the re-entry chain.
                 let exit_day = match trading.trading_day_before(lead, l0.exit.days_before_expiry) {
                     Some(d) => d,
