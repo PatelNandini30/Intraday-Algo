@@ -494,11 +494,40 @@ export default function App() {
 
           <div className="tbl-wrap">
             {tab === "trades" && (
-              <table>
-                <thead><tr><th>Entry Date</th><th>Entry Time</th><th>Exit Date</th><th>Exit Time</th><th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>Peak</th><th>% DD</th><th>Final MAE</th><th>Live DD</th></tr></thead>
-                <tbody>{res.trades.map((t) => (
-                  <tr key={t.trade_id}><td>{t.entry}</td><td>{t.entry_time}</td><td>{t.exit}</td><td>{t.exit_time}</td><td className={cls(t.pnl_pct)}>{num(t.pnl_pct)}%</td><td className={cls(t.net_pnl_rupees)}>{num(t.net_pnl_rupees)}</td><td>{num(t.cumulative)}</td><td>{num(t.peak ?? 0)}</td><td className="neg">{num(t.dd_pct)}%</td><td className="neg">{num(t.final_mae)}%</td><td className="neg">{num(t.live_dd)}%</td></tr>
-                ))}</tbody>
+              <table className="tradesheet">
+                <thead><tr>
+                  <th>#</th><th>Entry Date</th><th>Entry Time</th><th>Exit Date</th><th>Exit Time</th>
+                  <th>Expiry</th><th>Type</th><th>Strike</th><th>B/S</th><th>Qty</th>
+                  <th>Entry ₹</th><th>Exit ₹</th><th>MAE %</th><th>MFE %</th><th>Reason</th>
+                  <th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>% DD</th><th>Live DD</th>
+                </tr></thead>
+                <tbody>{res.trades.map((t) => {
+                  const legs = t.legs && t.legs.length ? t.legs : [{}];
+                  return legs.map((lg, li) => (
+                    <tr key={t.trade_id + "-" + li} className={(li === 0 ? "trade-top " : "leg-sub ") + (t.trade_id % 2 ? "band" : "")}>
+                      <td>{li === 0 ? t.trade_id : ""}</td>
+                      <td>{li === 0 ? t.entry : ""}</td>
+                      <td>{li === 0 ? t.entry_time : ""}</td>
+                      <td>{li === 0 ? t.exit : ""}</td>
+                      <td>{li === 0 ? t.exit_time : ""}</td>
+                      <td className="dim">{lg.expiry || ""}</td>
+                      <td><span className={"opt-tag " + (lg.type === "PE" ? "pe" : "ce")}>{lg.type || ""}</span></td>
+                      <td>{lg.strike != null ? num(lg.strike, 0) : ""}</td>
+                      <td><span className={"bs-tag " + (lg.side === "BUY" ? "buy" : "sell")}>{lg.side === "BUY" ? "B" : lg.side === "SELL" ? "S" : ""}</span></td>
+                      <td>{lg.qty ?? ""}</td>
+                      <td>{lg.entry_price != null ? num(lg.entry_price) : ""}</td>
+                      <td>{lg.exit_price != null ? num(lg.exit_price) : ""}</td>
+                      <td className="neg">{lg.mae != null ? num(lg.mae) + "%" : ""}</td>
+                      <td className="pos">{lg.mfe != null ? num(lg.mfe) + "%" : ""}</td>
+                      <td className="dim">{lg.reason || ""}</td>
+                      <td className={cls(t.pnl_pct)}>{li === 0 ? num(t.pnl_pct) + "%" : ""}</td>
+                      <td className={cls(t.net_pnl_rupees)}>{li === 0 ? num(t.net_pnl_rupees) : ""}</td>
+                      <td>{li === 0 ? num(t.cumulative) : ""}</td>
+                      <td className="neg">{li === 0 ? num(t.dd_pct) + "%" : ""}</td>
+                      <td className="neg">{li === 0 ? num(t.live_dd) + "%" : ""}</td>
+                    </tr>
+                  ));
+                })}</tbody>
               </table>
             )}
             {tab === "combined" && overlay && (

@@ -146,5 +146,22 @@ th:first-child,td:first-child { text-align:left; }
 th { color:var(--dim); font-weight:700; font-family:'Outfit'; text-transform:uppercase; font-size:10px; letter-spacing:.06em; }
 tbody tr:hover { background:var(--hover); }
 .tbl-wrap { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:8px 14px 14px; overflow:auto; max-height:540px; box-shadow:0 10px 30px rgba(0,0,0,.22); }
+
+/* algotest-style tradesheet: trade groups + leg detail */
+.tradesheet thead th { position:sticky; top:0; z-index:2; background:var(--bg2);
+  box-shadow:inset 0 -1px 0 var(--line); }
+.tradesheet td { text-align:center; padding:5px 9px; }
+.tradesheet td:nth-child(2), .tradesheet th:nth-child(2) { text-align:left; }
+.tradesheet tr.trade-top td { border-top:2px solid var(--violet); padding-top:7px; }
+.tradesheet tr.leg-sub td { color:var(--muted); border-bottom:1px solid var(--line-soft); }
+.tradesheet tr.band td { background:color-mix(in srgb, var(--violet) 5%, transparent); }
+.tradesheet tr:hover td { background:var(--hover); }
+.tradesheet .dim { color:var(--dim); font-size:11px; }
+.opt-tag { display:inline-block; min-width:26px; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:800; }
+.opt-tag.ce { color:#3b82f6; background:rgba(59,130,246,.14); }
+.opt-tag.pe { color:#f59e0b; background:rgba(245,158,11,.14); }
+.bs-tag { display:inline-block; min-width:18px; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:800; }
+.bs-tag.buy { color:var(--profit); background:color-mix(in srgb, var(--profit) 16%, transparent); }
+.bs-tag.sell { color:var(--loss); background:color-mix(in srgb, var(--loss) 16%, transparent); }
 .overlay-box h4 { color:var(--cyan); }
 .sub { font-size:11px; color:var(--muted); }

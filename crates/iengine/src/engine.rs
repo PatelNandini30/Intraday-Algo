@@ -591,6 +591,55 @@ pub fn run_backtest_aux(
     let first_day = *trading.days().first().unwrap();
     let last_day = *trading.days().last().unwrap();
 
+    // Fixed-entry mode: explicit dates override the DTE schedule — enter ONE
+    // trade on each listed date (the uploaded CSV is a list of entry dates).
+    let fixed_dates: Option<Vec<NaiveDate>> = strat.filter.as_ref().and_then(|f| {
+        if f.allow_dates.is_empty() {
+            None
+        } else {
+            let mut v = f.allow_dates.clone();
+            v.sort();
+            v.dedup();
+            Some(v)
+        }
+    });
+
+    if let Some(dates) = fixed_dates {
+        for d in dates {
+            if d < from || d > to || d < first_day || d > last_day {
+                continue;
+            }
+            // Weekday / block-date filters still apply on the chosen entry day.
+            if let Some(f) = &strat.filter {
+                if !f.allows(d) {
+                    continue;
+                }
+            }
+            // Cycle = nearest weekly expiry on/after the entry date.
+            let cycle = match cal.all().iter().copied().find(|e| *e >= d) {
+                Some(c) => c,
+                None => continue,
+            };
+            let lead_expiry = match leg_traded_expiry(cal, cycle, strat.legs[0].expiry) {
+                Some(e) => e,
+                None => continue,
+            };
+            if lead_expiry > last_day {
+                continue;
+            }
+            trade_id += 1;
+            match price_trade(store, strat, aux, cycle, trade_id, Some(d)) {
+                Some(mut rows) => result.rows.append(&mut rows),
+                None => {
+                    trade_id -= 1;
+                    result.skipped += 1;
+                }
+            }
+        }
+        return Ok(result);
+    }
+
+    // Normal DTE-scheduled mode.
     for cycle in cycles {
         // leg[0]'s actually-traded expiry gates the trade window + coverage.
         let lead_expiry = match leg_traded_expiry(cal, cycle, strat.legs[0].expiry) {
@@ -608,7 +657,7 @@ pub fn run_backtest_aux(
         if anchor < from || anchor > to || anchor < first_day {
             continue;
         }
-        // Entry filter / fixed-entry gate.
+        // Entry filter (weekday / block-date gate on the scheduled entry day).
         if let Some(f) = &strat.filter {
             if !f.allows(anchor) {
                 continue;
@@ -616,59 +665,7 @@ pub fn run_backtest_aux(
         }
 
         trade_id += 1;
-
-        // Spot-adjustment cap (whole-trade exit on underlying breach), from leg[0].
-        let spot_cap = strat.spot_adjust.as_ref().and_then(|adj| {
-            let l0 = &strat.legs[0];
-            let exp0 = leg_traded_expiry(cal, cycle, l0.expiry)?;
-            let ed = trading.trading_day_before(exp0, l0.entry.days_before_expiry)?;
-            let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
-            let eb = l0.entry.bar()?;
-            let xb = l0.exit.bar()?;
-            let espot = store.day(ed)?.spot_bar(eb)?[3] as i64;
-            compute_spot_cap(store, espot, ed, eb, xd, xb, adj)
-        });
-
-        let pending: Option<Vec<TradeLegRow>> = match &strat.overall {
-            Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id),
-            None => {
-                let mut rows = Vec::with_capacity(strat.legs.len());
-                let mut ok = true;
-                for (li, leg) in strat.legs.iter().enumerate() {
-                    let id = li as u32 + 1;
-                    let priced = match leg.segment {
-                        Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle),
-                        Segment::Futures => aux
-                            .futures
-                            .as_ref()
-                            .and_then(|fs| price_underlying_leg(store, fs, strat, leg, id, trade_id, cycle))
-                            .map(|r| vec![r]),
-                        Segment::Midcap100 => aux
-                            .midcap100
-                            .as_ref()
-                            .and_then(|ms| price_underlying_leg(store, ms, strat, leg, id, trade_id, cycle))
-                            .map(|r| vec![r]),
-                    };
-                    match priced {
-                        Some(mut rs) => rows.append(&mut rs),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    if let Some(c) = spot_cap {
-                        truncate_to_cap(&mut rows, c, store, strat);
-                    }
-                    Some(rows)
-                } else {
-                    None
-                }
-            }
-        };
-
-        match pending {
+        match price_trade(store, strat, aux, cycle, trade_id, None) {
             Some(mut rows) => result.rows.append(&mut rows),
             None => {
                 trade_id -= 1;
@@ -678,6 +675,66 @@ pub fn run_backtest_aux(
     }
 
     Ok(result)
+}
+
+/// Price a whole trade for one cycle: spot-adjustment cap + per-leg (or
+/// overall-stop) pricing. `entry_override` forces the entry day (fixed entry).
+fn price_trade(
+    store: &DataStore,
+    strat: &Strategy,
+    aux: &AuxStores,
+    cycle: NaiveDate,
+    trade_id: u32,
+    entry_override: Option<NaiveDate>,
+) -> Option<Vec<TradeLegRow>> {
+    let cal = store.expiries();
+    let trading = store.trading();
+
+    // Spot-adjustment cap (whole-trade exit on underlying breach), from leg[0].
+    let spot_cap = strat.spot_adjust.as_ref().and_then(|adj| {
+        let l0 = &strat.legs[0];
+        let exp0 = leg_traded_expiry(cal, cycle, l0.expiry)?;
+        let ed = match entry_override {
+            Some(d) => d,
+            None => trading.trading_day_before(exp0, l0.entry.days_before_expiry)?,
+        };
+        let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
+        let eb = l0.entry.bar()?;
+        let xb = l0.exit.bar()?;
+        let espot = store.day(ed)?.spot_bar(eb)?[3] as i64;
+        compute_spot_cap(store, espot, ed, eb, xd, xb, adj)
+    });
+
+    match &strat.overall {
+        Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id, entry_override),
+        None => {
+            let mut rows = Vec::with_capacity(strat.legs.len());
+            for (li, leg) in strat.legs.iter().enumerate() {
+                let id = li as u32 + 1;
+                let priced = match leg.segment {
+                    Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle, entry_override),
+                    Segment::Futures => aux
+                        .futures
+                        .as_ref()
+                        .and_then(|fs| price_underlying_leg(store, fs, strat, leg, id, trade_id, cycle, entry_override))
+                        .map(|r| vec![r]),
+                    Segment::Midcap100 => aux
+                        .midcap100
+                        .as_ref()
+                        .and_then(|ms| price_underlying_leg(store, ms, strat, leg, id, trade_id, cycle, entry_override))
+                        .map(|r| vec![r]),
+                };
+                match priced {
+                    Some(mut rs) => rows.append(&mut rs),
+                    None => return None,
+                }
+            }
+            if let Some(c) = spot_cap {
+                truncate_to_cap(&mut rows, c, store, strat);
+            }
+            Some(rows)
+        }
+    }
 }
 
 /// Nearest expiry of the leg's type on/after `day` (intraday every-day mode).
@@ -837,12 +894,17 @@ fn price_leg(
     leg_id: u32,
     trade_id: u32,
     cycle: NaiveDate,
+    entry_override: Option<NaiveDate>,
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
     let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
     let exit_bar = leg.exit.bar()?;
-    let mut entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
+    // Fixed-entry overrides the DTE-derived entry day with an explicit date.
+    let mut entry_day = match entry_override {
+        Some(d) => d,
+        None => trading.trading_day_before(expiry, leg.entry.days_before_expiry)?,
+    };
     let mut entry_bar = leg.entry.bar()?;
     if exit_day < entry_day {
         return None;
@@ -1044,9 +1106,13 @@ fn price_underlying_leg(
     leg_id: u32,
     trade_id: u32,
     cycle: NaiveDate,
+    entry_override: Option<NaiveDate>,
 ) -> Option<TradeLegRow> {
     let expiry = leg_traded_expiry(main.expiries(), cycle, leg.expiry)?;
-    let entry_day = main.trading().trading_day_before(expiry, leg.entry.days_before_expiry)?;
+    let entry_day = match entry_override {
+        Some(d) => d,
+        None => main.trading().trading_day_before(expiry, leg.entry.days_before_expiry)?,
+    };
     let exit_day = main.trading().trading_day_before(expiry, leg.exit.days_before_expiry)?;
     if exit_day < entry_day {
         return None;
@@ -1122,12 +1188,16 @@ fn price_trade_overall(
     ov: &OverallStop,
     cycle: NaiveDate,
     trade_id: u32,
+    entry_override: Option<NaiveDate>,
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
     let mut ctxs: Vec<LegCtx> = Vec::with_capacity(strat.legs.len());
     for (li, leg) in strat.legs.iter().enumerate() {
         let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
-        let entry_day = trading.trading_day_before(expiry, leg.entry.days_before_expiry)?;
+        let entry_day = match entry_override {
+            Some(d) => d,
+            None => trading.trading_day_before(expiry, leg.entry.days_before_expiry)?,
+        };
         let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
         if exit_day < entry_day {
             return None;

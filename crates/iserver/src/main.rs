@@ -117,7 +117,7 @@ async fn run_backtest_ep(
         let aux = AuxStores::open(&data_dir, &req.strategy);
         let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
         let a = analyze(&res.rows);
-        let mut json = analysis_json(&a, res.skipped);
+        let mut json = analysis_json(&a, &res.rows, res.skipped);
         // Optional NIFTY+Midcap overlay.
         if let Some(mc) = &req.midcap {
             use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
@@ -187,8 +187,42 @@ async fn export_xlsx_ep(
     Ok(resp)
 }
 
-fn analysis_json(a: &iengine::Analysis, skipped: u32) -> Value {
+fn reason_label(r: iengine::ExitReason) -> &'static str {
+    use iengine::ExitReason::*;
+    match r {
+        Time => "TIME",
+        StopLoss => "SL",
+        Target => "TARGET",
+        TrailingStop => "TRAIL SL",
+        OverallSl => "OVERALL SL",
+        OverallTarget => "OVERALL TGT",
+        SpotAdjust => "SPOT ADJ",
+    }
+}
+
+fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: u32) -> Value {
     let s = &a.summary;
+    // Per-trade leg detail (strike / type / B-S / prices), keyed by trade id.
+    use std::collections::HashMap;
+    let mut legs_by_trade: HashMap<u32, Vec<Value>> = HashMap::new();
+    for row in rows {
+        legs_by_trade.entry(row.trade_id).or_default().push(json!({
+            "leg_id": row.leg_id,
+            "expiry": row.expiry.to_string(),
+            "type": match row.opt { idata::OptType::Ce => "CE", idata::OptType::Pe => "PE" },
+            "strike": row.strike_x100 as f64 / 100.0,
+            "side": match row.side { idata::PosSide::Buy => "BUY", idata::PosSide::Sell => "SELL" },
+            "qty": row.qty,
+            "entry_price": row.entry_x100 as f64 / 100.0,
+            "exit_price": row.exit_x100 as f64 / 100.0,
+            "entry_spot": row.entry_spot_x100 as f64 / 100.0,
+            "exit_spot": row.exit_spot_x100 as f64 / 100.0,
+            "mae": row.mae_pct,
+            "mfe": row.mfe_pct,
+            "reason": reason_label(row.exit_reason),
+        }));
+    }
+
     let trades: Vec<Value> = a
         .trades
         .iter()
@@ -206,6 +240,7 @@ fn analysis_json(a: &iengine::Analysis, skipped: u32) -> Value {
                 "dd_pct": t.dd_pct,
                 "final_mae": t.final_mae,
                 "live_dd": t.live_dd,
+                "legs": legs_by_trade.remove(&t.trade_id).unwrap_or_default(),
             })
         })
         .collect();
