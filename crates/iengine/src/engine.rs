@@ -627,6 +627,20 @@ fn rolled_expiry(store: &DataStore, strat: &Strategy, leg: &Leg, mut expiry: Nai
     expiry
 }
 
+/// Expiry the leg's ENTRY day is anchored to (EOD gae.py:3647-3661): for
+/// next-type legs entry anchors to the CURRENT expiry while the contract/exit
+/// anchor to the NEXT expiry.
+fn entry_anchor_expiry(
+    cal: &idata::ExpiryCalendar,
+    cycle: NaiveDate,
+    et: ExpiryType,
+) -> Option<NaiveDate> {
+    match et {
+        ExpiryType::Weekly | ExpiryType::NextWeekly => Some(cycle),
+        ExpiryType::Monthly | ExpiryType::NextMonthly => cal.current_monthly(cycle),
+    }
+}
+
 /// The expiry a leg actually trades, given the cycle anchor `cycle`.
 fn leg_traded_expiry(
     cal: &idata::ExpiryCalendar,
@@ -1061,50 +1075,133 @@ fn price_leg(
     let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
     let exit_bar = leg.exit.bar()?;
+    // Entry anchors to the CURRENT expiry (next-type legs); exit to the traded expiry.
+    let entry_anchor = entry_anchor_expiry(store.expiries(), cycle, leg.expiry)?;
     // Fixed-entry overrides the DTE-derived entry day with an explicit date.
     let mut entry_day = match entry_override {
         Some(d) => d,
-        None => trading.trading_day_before(expiry, leg.entry.days_before_expiry)?,
+        None => trading.trading_day_before(entry_anchor, leg.entry.days_before_expiry)?,
     };
     let mut entry_bar = leg.entry.bar()?;
     if exit_day < entry_day {
         return None;
     }
 
-    let max_re = leg.re_entry.map(|r| r.max).unwrap_or(0);
-    let fresh = leg.re_entry.map(|r| r.fresh).unwrap_or(true);
+    // Re-entry config: separate SL vs target budgets + modes (EOD).
+    let re = leg.re_entry;
+    let sl_re = re.and_then(|r| r.on_sl());
+    let tgt_re = re.and_then(|r| r.on_target());
+    let fresh = re.map(|r| r.fresh).unwrap_or(true);
+    let mut sl_used = 0u32;
+    let mut tgt_used = 0u32;
     let mut forced_strike: Option<i64> = None;
-    let mut used = 0u32;
+    let mut cur_side = leg.side;
     let mut rows = Vec::new();
 
     loop {
+        let mut cleg = *leg;
+        cleg.side = cur_side;
         let row = price_one(
-            store, strat, leg, leg_id, trade_id, expiry, entry_day, entry_bar, exit_day, exit_bar,
+            store, strat, &cleg, leg_id, trade_id, expiry, entry_day, entry_bar, exit_day, exit_bar,
             if fresh { None } else { forced_strike },
         )?;
         forced_strike = Some(row.strike_x100);
         let reason = row.exit_reason;
         let ex_day = row.exit_date;
         let ex_bar = row.exit_minute - idata::types::SESSION_START_MIN;
+        let exit_level = row.raw_exit_x100;
+        let row_strike = row.strike_x100;
+        let row_opt = cleg.opt_type;
         rows.push(row);
 
-        let is_stop = matches!(
-            reason,
-            ExitReason::StopLoss | ExitReason::Target | ExitReason::TrailingStop
-        );
-        if used < max_re && is_stop {
-            if let Some((nd, nb)) = next_minute(store, ex_day, ex_bar) {
-                if (nd, nb) <= (exit_day, exit_bar) {
-                    entry_day = nd;
-                    entry_bar = nb;
-                    used += 1;
-                    continue;
+        // Choose re-entry budget/mode by exit reason (SL/trail → SL budget; target → target budget).
+        let is_sl = matches!(reason, ExitReason::StopLoss | ExitReason::TrailingStop);
+        let is_tgt = matches!(reason, ExitReason::Target);
+        let pick = if is_sl {
+            match sl_re {
+                Some((cnt, m)) if sl_used < cnt => {
+                    sl_used += 1;
+                    Some(m)
+                }
+                _ => None,
+            }
+        } else if is_tgt {
+            match tgt_re {
+                Some((cnt, m)) if tgt_used < cnt => {
+                    tgt_used += 1;
+                    Some(m)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mode = match pick {
+            Some(m) => m,
+            None => break,
+        };
+
+        // Re-entry bar: ASAP/LAZY next bar; MOMENTUM waits for price to re-cross the exit level.
+        let next = if mode.is_momentum() {
+            momentum_reentry(store, to_days(expiry), row_strike, row_opt, exit_level, ex_day, ex_bar, exit_day, exit_bar)
+        } else {
+            next_minute(store, ex_day, ex_bar)
+        };
+        match next {
+            Some((nd, nb)) if (nd, nb) <= (exit_day, exit_bar) => {
+                entry_day = nd;
+                entry_bar = nb;
+                cur_side = if mode.is_reverse() { opposite_side(cur_side) } else { leg.side };
+            }
+            _ => break,
+        }
+    }
+    Some(rows)
+}
+
+fn opposite_side(s: PosSide) -> PosSide {
+    match s {
+        PosSide::Buy => PosSide::Sell,
+        PosSide::Sell => PosSide::Buy,
+    }
+}
+
+/// Momentum re-entry: scan bars after the exit for the first where the option
+/// price re-crosses the exit level (same direction as the breach), within the
+/// holding window. Returns that (day, bar), or `None`.
+#[allow(clippy::too_many_arguments)]
+fn momentum_reentry(
+    store: &DataStore,
+    exp_days: i32,
+    strike_x100: i64,
+    opt: OptType,
+    level_x100: i64,
+    from_day: NaiveDate,
+    from_bar: u16,
+    to_day: NaiveDate,
+    to_bar: u16,
+) -> Option<(NaiveDate, u16)> {
+    let (sd, sb) = next_minute(store, from_day, from_bar)?;
+    let days = store.trading().days();
+    let i0 = days.binary_search(&sd).ok()?;
+    let i1 = days.binary_search(&to_day).ok()?;
+    for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+        let snap = match store.day(*day) {
+            Some(s) => s,
+            None => continue,
+        };
+        let start = if di == i0 { sb } else { 0 };
+        let end = if *day == to_day { to_bar } else { BARS_PER_DAY - 1 };
+        for bar in start..=end {
+            if let Some(b) = snap.contract_bar(exp_days, strike_x100, opt, bar) {
+                // Re-cross when the bar's high reaches up to the level or low reaches down to it.
+                if (b.high as i64) >= level_x100 && (b.low as i64) <= level_x100 {
+                    return Some((*day, bar));
                 }
             }
         }
-        break;
     }
-    Some(rows)
+    None
 }
 
 /// Price one (re)entry of a leg between `entry_day/bar` and the scheduled
@@ -1270,9 +1367,10 @@ fn price_underlying_leg(
     entry_override: Option<NaiveDate>,
 ) -> Option<TradeLegRow> {
     let expiry = leg_traded_expiry(main.expiries(), cycle, leg.expiry)?;
+    let entry_anchor = entry_anchor_expiry(main.expiries(), cycle, leg.expiry)?;
     let entry_day = match entry_override {
         Some(d) => d,
-        None => main.trading().trading_day_before(expiry, leg.entry.days_before_expiry)?,
+        None => main.trading().trading_day_before(entry_anchor, leg.entry.days_before_expiry)?,
     };
     let exit_day = main.trading().trading_day_before(expiry, leg.exit.days_before_expiry)?;
     if exit_day < entry_day {
@@ -1355,9 +1453,10 @@ fn price_trade_overall(
     let mut ctxs: Vec<LegCtx> = Vec::with_capacity(strat.legs.len());
     for (li, leg) in strat.legs.iter().enumerate() {
         let expiry = leg_traded_expiry(store.expiries(), cycle, leg.expiry)?;
+        let entry_anchor = entry_anchor_expiry(store.expiries(), cycle, leg.expiry)?;
         let entry_day = match entry_override {
             Some(d) => d,
-            None => trading.trading_day_before(expiry, leg.entry.days_before_expiry)?,
+            None => trading.trading_day_before(entry_anchor, leg.entry.days_before_expiry)?,
         };
         let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
         if exit_day < entry_day {
