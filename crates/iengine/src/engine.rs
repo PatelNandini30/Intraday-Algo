@@ -154,8 +154,7 @@ fn grid_interval(strikes: &[i64]) -> i64 {
 
 /// ATM strike value (x100) per EOD: `round(spot/interval)*interval` with
 /// banker's rounding (round-half-to-even — Python `round()`).
-fn atm_value(strikes: &[i64], spot_x100: i64) -> Option<i64> {
-    let interval = grid_interval(strikes);
+fn atm_value(strikes: &[i64], spot_x100: i64, interval: i64) -> Option<i64> {
     if interval <= 0 {
         return strikes.get(nearest_idx(strikes, spot_x100)?).copied();
     }
@@ -175,9 +174,9 @@ fn resolve_offset_strike(
     spot_x100: i64,
     opt: OptType,
     mode: StrikeMode,
+    interval: i64,
 ) -> Option<i64> {
-    let interval = grid_interval(strikes);
-    let atm = atm_value(strikes, spot_x100)?;
+    let atm = atm_value(strikes, spot_x100, interval)?;
     // EOD computes strike VALUES (atm ± N*interval), then snaps to the grid.
     let target: i64 = match mode {
         StrikeMode::Atm => atm,
@@ -227,7 +226,10 @@ fn pick_by_premium(
 }
 
 /// Resolve a leg's strike, including premium-based modes (which read the chain
-/// at the entry minute from the snapshot).
+/// at the entry minute from the snapshot). `gap_x100` overrides the strike step
+/// (0 = derive from the grid); `buffer` shifts the resolved strike (CE up, PE
+/// down) to the grid.
+#[allow(clippy::too_many_arguments)]
 fn resolve_strike(
     snap: &SnapshotReader,
     exp_days: i32,
@@ -235,18 +237,47 @@ fn resolve_strike(
     spot_x100: i64,
     opt: OptType,
     mode: StrikeMode,
+    gap_x100: i64,
+    buffer: Option<crate::strategy::StrikeBuffer>,
 ) -> Option<i64> {
     let strikes = snap.strikes_for(exp_days);
     if strikes.is_empty() {
         return None;
     }
+    let interval = if gap_x100 > 0 { gap_x100 } else { grid_interval(strikes) };
+
+    let base = resolve_strike_base(snap, strikes, exp_days, bar, spot_x100, opt, mode, interval)?;
+    // Strike buffer: shift by pct, CE rounds UP (ceil), PE rounds DOWN (floor).
+    match buffer {
+        Some(b) if b.pct != 0.0 && interval > 0 => {
+            let shifted = base as f64 * (1.0 + b.pct / 100.0);
+            let snapped = match opt {
+                OptType::Ce => ((shifted / interval as f64).ceil() as i64) * interval,
+                OptType::Pe => ((shifted / interval as f64).floor() as i64) * interval,
+            };
+            snap_to_grid(strikes, snapped)
+        }
+        _ => Some(base),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_strike_base(
+    snap: &SnapshotReader,
+    strikes: &[i64],
+    exp_days: i32,
+    bar: u16,
+    spot_x100: i64,
+    opt: OptType,
+    mode: StrikeMode,
+    interval: i64,
+) -> Option<i64> {
     // Offset modes first.
-    if let Some(s) = resolve_offset_strike(strikes, spot_x100, opt, mode) {
+    if let Some(s) = resolve_offset_strike(strikes, spot_x100, opt, mode, interval) {
         return Some(s);
     }
-    let interval = grid_interval(strikes);
     // ATM reference (banker's-rounded value snapped to an existing strike).
-    let atm_strike = snap_to_grid(strikes, atm_value(strikes, spot_x100)?)?;
+    let atm_strike = snap_to_grid(strikes, atm_value(strikes, spot_x100, interval)?)?;
 
     // Premium of every strike for this option at the entry minute.
     let chain: Vec<(i64, i64)> = strikes
@@ -265,7 +296,6 @@ fn resolve_strike(
     };
 
     match mode {
-        // CLOSEST_PREMIUM tie-break is CE-max / PE-min only (no |strike-atm|).
         StrikeMode::ClosestPremium(t) => {
             pick_closest_premium(&chain, (t * 100.0).round() as i64, opt)
         }
@@ -287,7 +317,6 @@ fn resolve_strike(
         }
         StrikeMode::StraddleWidth { mult, dir } => {
             let s = straddle()?;
-            // raw = atm ± mult*straddle; snap to interval via banker's rounding.
             let raw = atm_strike as f64 + mult * s as f64 * dir as f64;
             let target = if interval > 0 {
                 ((raw / interval as f64).round_ties_even() as i64) * interval
@@ -296,12 +325,21 @@ fn resolve_strike(
             };
             snap_to_grid(strikes, target)
         }
-        // ATM_STRADDLE_PREMIUM_% reduces to CLOSEST_PREMIUM on the % target.
         StrikeMode::AtmStraddlePremPct(pct) => {
             let s = straddle()?;
             let target = (pct / 100.0 * s as f64).round() as i64;
             pick_closest_premium(&chain, target, opt)
         }
+        // SYNTHETIC_FUTURE: strike minimizing |CE − PE| (EOD gae.py:1178-1200).
+        StrikeMode::SyntheticFuture => strikes
+            .iter()
+            .filter_map(|s| {
+                let ce = snap.contract_bar(exp_days, *s, OptType::Ce, bar)?.close as i64;
+                let pe = snap.contract_bar(exp_days, *s, OptType::Pe, bar)?.close as i64;
+                Some((*s, (ce - pe).abs()))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then((a.0 - spot_x100).abs().cmp(&(b.0 - spot_x100).abs())))
+            .map(|x| x.0),
         _ => None,
     }
 }
@@ -1226,7 +1264,7 @@ fn price_one(
 
     let want_strike = match forced_strike {
         Some(s) => s,
-        None => resolve_strike(entry_snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike)?,
+        None => resolve_strike(entry_snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike, (leg.strike_gap * 100.0).round() as i64, leg.strike_buffer)?,
     };
     // Zero-contracts shift toward ATM if the chosen strike isn't tradeable.
     let (strike, raw_entry) =
@@ -1467,8 +1505,10 @@ fn price_trade_overall(
         let snap = store.day(entry_day)?;
         let exp_days = to_days(expiry);
         let entry_spot = snap.spot_bar(entry_bar)?[3] as i64;
-        let strike =
-            resolve_strike(snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike)?;
+        let strike = resolve_strike(
+            snap.as_ref(), exp_days, entry_bar, entry_spot, leg.opt_type, leg.strike,
+            (leg.strike_gap * 100.0).round() as i64, leg.strike_buffer,
+        )?;
         let raw_entry = snap.contract_bar(exp_days, strike, leg.opt_type, entry_bar)?.close as i64;
         let entry_px = apply_slippage(raw_entry, leg.side, true, strat.slippage_pct);
         ctxs.push(LegCtx {
@@ -1855,10 +1895,11 @@ mod tests {
     #[test]
     fn nearest_and_offsets() {
         let strikes = [2_295_000i64, 2_300_000, 2_305_000, 2_310_000];
+        let iv = grid_interval(&strikes);
         assert_eq!(nearest_idx(&strikes, 2_301_000), Some(1));
-        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Otm(1)), Some(2_305_000));
-        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Pe, StrikeMode::Otm(1)), Some(2_295_000));
-        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Itm(1)), Some(2_295_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Otm(1), iv), Some(2_305_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Pe, StrikeMode::Otm(1), iv), Some(2_295_000));
+        assert_eq!(resolve_offset_strike(&strikes, 2_301_000, OptType::Ce, StrikeMode::Itm(1), iv), Some(2_295_000));
     }
 
     #[test]
