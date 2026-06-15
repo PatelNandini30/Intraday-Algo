@@ -383,6 +383,39 @@ async fn optimize_ep(
     Json(json!({ "job_id": id, "status": "queued" }))
 }
 
+/// Run the sweep and stream a ZIP of the master summary + per-combo XLSX
+/// (each with a Combined (Midcap) sheet when the spec configures the overlay).
+async fn optimize_zip_ep(
+    State(st): State<AppState>,
+    Json(req): Json<OptimizeReq>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let cost = 3000u32.min(st.gate_budget);
+    let _permit = st.gate.clone().acquire_many_owned(cost).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let data_dir = st.data_dir.clone();
+    let uniq = st.next_id.fetch_add(1, Ordering::Relaxed);
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let spec = req.spec;
+        let store = DataStore::open(&data_dir, &spec.base.symbol)?;
+        let aux = AuxStores::open(&data_dir, &spec.base);
+        let midcap_store = spec.midcap.as_ref().and_then(|m| DataStore::open(&data_dir, &m.symbol).ok());
+        let tmp = std::env::temp_dir().join(format!("optim-{}-{}.zip", std::process::id(), uniq));
+        ioptim::run_to_zip(&store, &spec, &tmp, &aux, midcap_store.as_ref())?;
+        let bytes = std::fs::read(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert("content-type", "application/zip".parse().unwrap());
+    h.insert("content-disposition", "attachment; filename=\"intraday-optimizer.zip\"".parse().unwrap());
+    Ok(resp)
+}
+
 async fn set_status(st: &AppState, id: &str, status: &str) {
     let mut jobs = st.jobs.lock().await;
     if let Some(j) = jobs.get_mut(id) {
@@ -624,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/backtest", post(run_backtest_ep))
         .route("/backtest/xlsx", post(export_xlsx_ep))
         .route("/optimize", post(optimize_ep))
+        .route("/optimize/zip", post(optimize_zip_ep))
         .route("/jobs/:id", get(job_ep))
         // ShellQuant intraday contract (Arrow IPC tradesheet, synchronous).
         .route("/api/intraday/backtest", post(intraday_backtest_ep))

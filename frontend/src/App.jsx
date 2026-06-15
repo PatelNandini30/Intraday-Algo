@@ -317,16 +317,21 @@ export default function App() {
     } catch (e) { setErr(String(e.message || e)); }
   }
 
+  function buildOptimSpec() {
+    const spec = {
+      base: buildStrategy(s), from: s.fromDate, to: s.toDate,
+      entry_dte: parseNums(s.optEntryDte), exit_dte: parseNums(s.optExitDte),
+      sl_pct: parseNums(s.optSlPct), target_pct: parseNums(s.optTargetPct),
+      objective: s.optObjective,
+    };
+    if (s.mcOn) spec.midcap = { symbol: s.mcSymbol, legs: [{ mode: s.mcMode === "hypothetical" ? "Hypothetical" : "Spot", position: s.mcPos, cost_pct_per_month: Number(s.mcCost) }] };
+    return spec;
+  }
+
   async function runOptimize() {
     setOptBusy(true); setErr(null); setCombos(null); setOptStatus("submitting…");
     try {
-      const spec = {
-        base: buildStrategy(s), from: s.fromDate, to: s.toDate,
-        entry_dte: parseNums(s.optEntryDte), exit_dte: parseNums(s.optExitDte),
-        sl_pct: parseNums(s.optSlPct), target_pct: parseNums(s.optTargetPct),
-        objective: s.optObjective,
-      };
-      const r = await fetch("/optimize", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ spec }) });
+      const r = await fetch("/optimize", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ spec: buildOptimSpec() }) });
       if (!r.ok) throw new Error(await r.text());
       const { job_id } = await r.json();
       setOptStatus("queued: " + job_id);
@@ -337,6 +342,21 @@ export default function App() {
         if (j.status === "done") { setCombos(j.result.combos); setTab("optimizer"); setOptOpen(false); break; }
         if (j.status === "failed") throw new Error(j.error || "job failed");
       }
+    } catch (e) { setErr(String(e.message || e)); }
+    setOptBusy(false);
+  }
+
+  async function downloadOptimZip() {
+    setOptBusy(true); setErr(null); setOptStatus("building ZIP (per-combo tradesheets)…");
+    try {
+      const r = await fetch("/optimize/zip", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ spec: buildOptimSpec() }) });
+      if (!r.ok) throw new Error(await r.text());
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = `${s.symbol}-optimizer.zip`; a.click();
+      URL.revokeObjectURL(url);
+      setOptStatus("ZIP downloaded");
     } catch (e) { setErr(String(e.message || e)); }
     setOptBusy(false);
   }
@@ -488,7 +508,10 @@ export default function App() {
             </div>
             <div className="modal-foot">
               <span className="sub">{optStatus}</span>
-              <button className="run-btn" onClick={runOptimize} disabled={optBusy}><Play size={15} /> {optBusy ? "Optimizing…" : "Run Optimization"}</button>
+              <span style={{ display: "flex", gap: 10 }}>
+                <button className="opt-open" onClick={downloadOptimZip} disabled={optBusy}><Download size={15} /> Download ZIP</button>
+                <button className="run-btn" onClick={runOptimize} disabled={optBusy}><Play size={15} /> {optBusy ? "Optimizing…" : "Run Optimization"}</button>
+              </span>
             </div>
           </div>
         </div>
@@ -503,6 +526,7 @@ export default function App() {
               {combos && <button className={tab === "optimizer" ? "on" : ""} onClick={() => setTab("optimizer")}>Optimizer · {combos.length}</button>}
             </div>
             {sm && tab !== "optimizer" && <button className="add" onClick={exportXlsx}><Download size={14} /> Export Excel</button>}
+            {combos && tab === "optimizer" && <button className="add" onClick={downloadOptimZip} disabled={optBusy}><Download size={14} /> Download ZIP</button>}
           </div>
           {sm && tab !== "optimizer" && (<>
           <div className="kpis">
