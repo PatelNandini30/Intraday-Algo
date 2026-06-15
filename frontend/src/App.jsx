@@ -13,6 +13,8 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 
 const INDEXES = ["NIFTY", "MIDCPNIFTY", "BANKNIFTY", "FINNIFTY"];
 const EXPIRIES = [["Weekly", "Weekly"], ["NextWeekly", "Next Weekly"], ["Monthly", "Monthly"], ["NextMonthly", "Next Monthly"]];
+// AlgoTest strike-gap options (StrikeIntervalSelect): 50 / 100. 0 = auto (derive from index).
+const STRIKE_GAPS = [[0, "Auto"], [50, "50"], [100, "100"]];
 const CRITERIA = [
   ["strike_type", "Strike Type"], ["closest_premium", "Closest Premium"],
   ["premium_gte", "Premium ≥"], ["premium_lte", "Premium ≤"], ["premium_range", "Premium Range"],
@@ -207,7 +209,7 @@ function LegCard({ leg, idx, set, remove }) {
             </div>
           )}
           <div className="lc-advrow">
-            <div className="fld"><span className="field-label">Strike gap (0=auto)</span><input type="number" value={leg.strikeGap} onChange={(e) => u({ strikeGap: e.target.value })} style={{ width: 90 }} /></div>
+            <div className="fld"><span className="field-label">Strike gap</span><select value={leg.strikeGap} onChange={(e) => u({ strikeGap: Number(e.target.value) })} style={{ width: 90 }}>{STRIKE_GAPS.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select></div>
             <Toggle on={leg.bufOn} set={(v) => u({ bufOn: v })} label="Strike Buffer %" />
             {leg.bufOn && <span className="sub-inline"><input type="number" step="0.1" value={leg.bufPct} onChange={(e) => u({ bufPct: e.target.value })} title="buffer %" /></span>}
           </div>

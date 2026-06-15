@@ -301,6 +301,11 @@ mod tests {
         assert!((c.midcap_leg_pnl_pct - (-1.0)).abs() < 1e-6);
         // combined = nifty +1% + midcap -1% = ~0%.
         assert!(c.combined_net_pct.abs() < 1e-6);
+        // EOD Midcap MAE/MFE: entry-day bar EXCLUDED (scan bar6..360), ÷ f_entry
+        // (=10000, cost 0). Only bar360 has data: high 10100, low 10090.
+        // SELL: MAE=(1-10100/10000)*100=-1.0, MFE=(1-10090/10000)*100=-0.9.
+        assert!((c.midcap_mae - (-1.0)).abs() < 1e-6, "midcap_mae={}", c.midcap_mae);
+        assert!((c.midcap_mfe - (-0.9)).abs() < 1e-6, "midcap_mfe={}", c.midcap_mfe);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
