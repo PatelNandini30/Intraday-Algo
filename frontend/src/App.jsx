@@ -100,9 +100,11 @@ function buildStrategy(s) {
   } : null;
   const fixed = s.fixedDates || [];
   const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
-  const spot_adjust = s.saOn ? { dir: s.saDir, basis: s.saBasis, value: Number(s.saVal), reentry: !!s.saReentry } : null;
-  const rollover_min_days = s.rollOn ? Number(s.rollMinDays) : null;
-  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, rollover_strike_mode: s.rollStrike, square_off: s.squareOff, legs };
+  const spot_adjust = s.saOn ? {
+    dir: s.saDir, basis: s.saBasis, value: Number(s.saVal), reentry: !!s.saReentry,
+    max_reentries: (s.saReentry && s.saMaxRe !== "unlimited") ? Number(s.saMaxRe) : null,
+  } : null;
+  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days: null, rollover_reentry: !!s.rollOn, rollover_strike_mode: s.rollStrike, square_off: s.squareOff, legs };
 }
 
 const Seg = ({ value, onChange, options, cls2 = "" }) => (
@@ -220,15 +222,15 @@ function LegCard({ leg, idx, set, remove }) {
 }
 
 const DEFAULT = {
-  symbol: "NIFTY", lotSize: 75, slippage: 0, fromDate: "2025-01-01", toDate: "2026-02-06",
+  symbol: "NIFTY", lotSize: 65, slippage: 0, fromDate: "2025-01-01", toDate: "2026-02-06",
   entryDte: 1, exitDte: 0, entryTime: "09:20", exitTime: "15:15",
   weekdays: [{ n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true }, { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true }, { n: 5, label: "Fri", on: true }],
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
-  saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false,
+  saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false, saMaxRe: "unlimited",
   msaOn: false, msaDir: "Both", msaBasis: "Pct", msaVal: 1,
-  rollOn: false, rollMinDays: 2, rollStrike: "Fresh",
+  rollOn: false, rollStrike: "Fresh",
   squareOff: "Partial",
   fixedDates: [],
   legs: [newLeg("Ce", "Sell")],
@@ -288,8 +290,10 @@ export default function App() {
   }
 
   async function run() {
-    if (+s.entryDte <= +s.exitDte) {
-      setErr(`Invalid DTE: Entry days before expiry (${s.entryDte}) must be greater than exit days (${s.exitDte}). Lower DTE is a later calendar date, so entry would fall after exit.`);
+    // With Re-entry Rollover ON, exit DTE is measured against the NEXT expiry, so
+    // entry DTE ≤ exit DTE (incl. 0/0) is valid. Otherwise entry must precede exit.
+    if (!s.rollOn && +s.entryDte <= +s.exitDte) {
+      setErr(`Invalid DTE: Entry days before expiry (${s.entryDte}) must be greater than exit days (${s.exitDte}). Lower DTE is a later calendar date, so entry would fall after exit. (Turn on Re-entry Rollover to roll into the next expiry.)`);
       return;
     }
     setBusy(true); setErr(null); setRes(null); setOverlay(null);
@@ -446,6 +450,14 @@ export default function App() {
                 <input type="number" step="0.1" value={s.saVal} onChange={(e) => u({ saVal: e.target.value })} />
                 <Basis v={s.saBasis} on={(x) => u({ saBasis: x })} />
                 <Toggle on={s.saReentry} set={(v) => u({ saReentry: v })} label="re-enter" />
+              {s.saReentry && (<>
+                <span className="sub">max</span>
+                <select value={s.saMaxRe} onChange={(e) => u({ saMaxRe: e.target.value })}>
+                  <option value="unlimited">Unlimited</option>
+                  <option value="1">1</option><option value="2">2</option>
+                  <option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                </select>
+              </>)}
               </span>)}
             </div>
             {s.mcOn && (
@@ -460,11 +472,9 @@ export default function App() {
               </div>
             )}
             <div className="lc-advrow" style={{ marginTop: 8 }}>
-              <Toggle on={s.rollOn} set={(v) => u({ rollOn: v })} label="Rollover" />
+              <Toggle on={s.rollOn} set={(v) => u({ rollOn: v })} label="Re-entry Rollover" />
               {s.rollOn && (<span className="sub-inline">
-                <span className="sub">roll if ≤</span>
-                <input type="number" value={s.rollMinDays} onChange={(e) => u({ rollMinDays: e.target.value })} />
-                <span className="sub">days to expiry · strike</span>
+                <span className="sub">roll to next expiry · strike</span>
                 <Seg value={s.rollStrike} onChange={(v) => u({ rollStrike: v })} options={[["Fresh", "Fresh"], ["Fixed", "Fixed"]]} />
               </span>)}
             </div>

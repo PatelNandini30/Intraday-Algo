@@ -239,6 +239,7 @@ fn reason_label(r: iengine::ExitReason) -> &'static str {
         CompleteStopLoss => "COMPLETE SL",
         CompleteTarget => "COMPLETE TGT",
         FilterEnd => "FILTER END",
+        Rollover => "ROLLOVER",
     }
 }
 
@@ -546,6 +547,7 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
         filter: None,
         spot_adjust: None,
         rollover_min_days: None,
+        rollover_reentry: false,
         square_off: Default::default(),
         rollover_strike_mode: Default::default(),
         legs,

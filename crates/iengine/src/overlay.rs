@@ -446,7 +446,7 @@ mod tests {
         let cfg = MidcapConfig {
             symbol: "MIDCPNIFTY".into(),
             legs: vec![MidcapLeg { mode: MidcapMode::Spot, position: PosSide::Sell, cost_pct_per_month: 0.0 }],
-            spot_adjust: Some(SpotAdjust { dir: SpotDir::Rise, basis: StopBasis::Pct, value: 0.5, reentry: false }),
+            spot_adjust: Some(SpotAdjust { dir: SpotDir::Rise, basis: StopBasis::Pct, value: 0.5, reentry: false, max_reentries: None }),
         };
         let ov = compute_overlay(&a, &rows, &store, &cfg);
         let c = &ov.trades[0];

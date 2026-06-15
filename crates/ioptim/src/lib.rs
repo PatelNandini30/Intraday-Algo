@@ -286,6 +286,7 @@ mod tests {
             filter: None,
             spot_adjust: None,
             rollover_min_days: None,
+            rollover_reentry: false,
             square_off: Default::default(),
             rollover_strike_mode: Default::default(),
         }

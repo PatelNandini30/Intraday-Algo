@@ -328,9 +328,13 @@ pub struct SpotAdjust {
     pub basis: StopBasis,
     pub value: f64,
     /// If set, on a breach the whole trade exits and re-enters fresh the same
-    /// day, keeping the original scheduled exit (cascades up to 8 levels).
+    /// day, keeping the original scheduled exit (cascades within the cycle).
     #[serde(default)]
     pub reentry: bool,
+    /// Max spot-adjust re-entries within one expiry cycle (resets each rollover).
+    /// `None` = unlimited.
+    #[serde(default)]
+    pub max_reentries: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,4 +398,10 @@ pub struct Strategy {
     /// roll to the next expiry of the same type. `None` = no rollover.
     #[serde(default)]
     pub rollover_min_days: Option<u32>,
+    /// Re-entry rollover (algotest-style): hold the NEXT expiry's contract and
+    /// roll continuously across consecutive expiries. Entry = `entry DTE` before
+    /// expiry E_k, exit = `exit DTE` before the next expiry E_k+1 (contract held
+    /// = E_k+1). Repeats for every consecutive expiry pair across the range.
+    #[serde(default)]
+    pub rollover_reentry: bool,
 }

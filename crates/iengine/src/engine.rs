@@ -68,6 +68,9 @@ pub enum ExitReason {
     /// Filter/segment window ended before the trade's natural expiry — the open
     /// trade is squared off on the segment's last trading day; no re-entry after.
     FilterEnd,
+    /// Re-entry rollover boundary: the trade reached its scheduled exit on the
+    /// next expiry and the chain rolls into the following contract.
+    Rollover,
 }
 
 /// One priced leg of one trade.
@@ -1039,6 +1042,53 @@ pub fn run_backtest_aux(
         return Ok(result);
     }
 
+    // Re-entry rollover: hold the NEXT expiry's contract and roll continuously
+    // across consecutive expiries. For each pair (E_k, E_k+1): enter `entry DTE`
+    // before E_k, trade/exit `exit DTE` before E_k+1 (contract = E_k+1). The
+    // boundary (scheduled) exit is relabelled ROLLOVER; spot-adjust re-entries
+    // and per-leg re-entries run inside each cycle as usual.
+    if strat.rollover_reentry {
+        let l0 = &strat.legs[0];
+        let roll_cycles = cycle_expiries(store, l0);
+        for w in roll_cycles.windows(2) {
+            let (e_k, e_next) = (w[0], w[1]);
+            if e_next > last_day {
+                continue;
+            }
+            let entry_day = match trading.trading_day_before(e_k, l0.entry.days_before_expiry) {
+                Some(d) => d,
+                None => continue,
+            };
+            if entry_day < from || entry_day > to || entry_day < first_day {
+                continue;
+            }
+            // Weekday / block-date filter still gates the entry day.
+            if let Some(f) = &strat.filter {
+                if !f.allows(entry_day) {
+                    continue;
+                }
+            }
+            trade_id += 1;
+            // Cycle anchor = the next expiry → traded contract & exit anchor to it;
+            // entry_override forces entry onto E_k.
+            match price_trade(store, strat, aux, e_next, trade_id, Some(entry_day), &mut fixed_strikes) {
+                Some(mut rows) => {
+                    for r in rows.iter_mut() {
+                        if r.exit_reason == ExitReason::Time {
+                            r.exit_reason = ExitReason::Rollover; // scheduled exit = roll boundary
+                        }
+                    }
+                    result.rows.append(&mut rows);
+                }
+                None => {
+                    trade_id -= 1;
+                    result.skipped += 1;
+                }
+            }
+        }
+        return Ok(result);
+    }
+
     // Normal DTE-scheduled mode.
     for cycle in cycles {
         // leg[0]'s actually-traded expiry gates the trade window + coverage.
@@ -1147,12 +1197,16 @@ fn price_trade(
             if let Some(c) = spot_cap {
                 truncate_to_cap(&mut rows, c, store, strat);
                 // Spot-adjustment re-entry: re-enter fresh same-bar, keep the
-                // original scheduled exit, cascade up to 8 levels (EOD).
+                // original scheduled exit, cascade within the cycle. The depth cap
+                // is configurable (`max_reentries`; None = unlimited), with a hard
+                // 5000 safety guard. The counter is per-cycle (it resets every
+                // rollover, since each rolled trade calls price_trade afresh).
                 if let Some(adj) = &strat.spot_adjust {
                     if adj.reentry {
+                        let max_re = adj.max_reentries.unwrap_or(u32::MAX).min(5000);
                         let mut seg_start = next_minute(store, c.0, c.1);
                         let mut depth = 0;
-                        while let (Some((sd, sb)), true) = (seg_start, depth < 8) {
+                        while let (Some((sd, sb)), true) = (seg_start, depth < max_re) {
                             depth += 1;
                             let mut seg = match price_legs_segment(store, strat, cycle, trade_id, sd, sb) {
                                 Some(s) if !s.is_empty() => s,
@@ -2051,7 +2105,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None, square_off: Default::default(), rollover_strike_mode: Default::default() }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None, rollover_reentry: false, square_off: Default::default(), rollover_strike_mode: Default::default() }
     }
 
     #[test]
