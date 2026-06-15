@@ -197,6 +197,8 @@ fn reason_label(r: iengine::ExitReason) -> &'static str {
         OverallSl => "OVERALL SL",
         OverallTarget => "OVERALL TGT",
         SpotAdjust => "SPOT ADJ",
+        CompleteStopLoss => "COMPLETE SL",
+        CompleteTarget => "COMPLETE TGT",
     }
 }
 

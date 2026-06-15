@@ -62,6 +62,9 @@ pub enum ExitReason {
     OverallTarget,
     /// Underlying spot adjustment (whole trade exits together).
     SpotAdjust,
+    /// Square-off COMPLETE: collateral exit forced by another leg's SL/target.
+    CompleteStopLoss,
+    CompleteTarget,
 }
 
 /// One priced leg of one trade.
@@ -745,6 +748,57 @@ fn compute_spot_cap(
 }
 
 /// Truncate any scheduled-time leg exits to the spot-adjustment bar.
+/// Square-off COMPLETE (EOD gae.py:2793-2820): the first per-leg SL/target
+/// exits the WHOLE trade that bar. Other legs (and any re-entries after the
+/// trigger) are truncated to the trigger with a COMPLETE_* reason.
+fn apply_square_off_complete(rows: &mut Vec<TradeLegRow>, store: &DataStore, strat: &Strategy) {
+    // Earliest per-leg stop/target trigger.
+    let mut cap: Option<(NaiveDate, u16, bool)> = None; // (day, bar, is_target)
+    for r in rows.iter() {
+        let is_tgt = matches!(r.exit_reason, ExitReason::Target);
+        if matches!(r.exit_reason, ExitReason::StopLoss | ExitReason::TrailingStop | ExitReason::Target) {
+            let b = r.exit_minute - idata::types::SESSION_START_MIN;
+            let key = (r.exit_date, b);
+            if cap.map(|(cd, cb, _)| key < (cd, cb)).unwrap_or(true) {
+                cap = Some((r.exit_date, b, is_tgt));
+            }
+        }
+    }
+    let (cd, cb, is_tgt) = match cap {
+        Some(c) => c,
+        None => return,
+    };
+    let reason = if is_tgt { ExitReason::CompleteTarget } else { ExitReason::CompleteStopLoss };
+    // Drop re-entries that begin after the trigger (the trade is over).
+    rows.retain(|r| (r.entry_date, r.entry_minute - idata::types::SESSION_START_MIN) <= (cd, cb));
+    // Truncate legs still open past the trigger to the trigger bar (market fill).
+    for r in rows.iter_mut() {
+        if r.exit_reason != ExitReason::Time {
+            continue;
+        }
+        let r_bar = r.exit_minute - idata::types::SESSION_START_MIN;
+        if (r.exit_date, r_bar) <= (cd, cb) {
+            continue;
+        }
+        let exp = to_days(r.expiry);
+        if let Some(snap) = store.day(cd) {
+            if let Some(b) = snap.contract_bar(exp, r.strike_x100, r.opt, cb) {
+                let raw = b.close as i64;
+                r.raw_exit_x100 = raw;
+                r.exit_x100 = apply_slippage(raw, r.side, false, strat.slippage_pct);
+                r.net_pnl_x100 = match r.side {
+                    PosSide::Sell => r.entry_x100 - r.exit_x100,
+                    PosSide::Buy => r.exit_x100 - r.entry_x100,
+                };
+                r.exit_date = cd;
+                r.exit_minute = idata::types::SESSION_START_MIN + cb;
+                r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
+                r.exit_reason = reason;
+            }
+        }
+    }
+}
+
 fn truncate_to_cap(rows: &mut [TradeLegRow], cap: (NaiveDate, u16), store: &DataStore, strat: &Strategy) {
     let (cd, cb) = cap;
     for r in rows.iter_mut() {
@@ -942,12 +996,81 @@ fn price_trade(
                     None => return None,
                 }
             }
+            // Square-off COMPLETE: first leg SL/target closes the whole trade.
+            if strat.square_off == crate::strategy::SquareOff::Complete {
+                apply_square_off_complete(&mut rows, store, strat);
+            }
             if let Some(c) = spot_cap {
                 truncate_to_cap(&mut rows, c, store, strat);
+                // Spot-adjustment re-entry: re-enter fresh same-bar, keep the
+                // original scheduled exit, cascade up to 8 levels (EOD).
+                if let Some(adj) = &strat.spot_adjust {
+                    if adj.reentry {
+                        let mut seg_start = next_minute(store, c.0, c.1);
+                        let mut depth = 0;
+                        while let (Some((sd, sb)), true) = (seg_start, depth < 8) {
+                            depth += 1;
+                            let mut seg = match price_legs_segment(store, strat, cycle, trade_id, sd, sb) {
+                                Some(s) if !s.is_empty() => s,
+                                _ => break,
+                            };
+                            // Breach within this segment from leg[0]'s entry spot at (sd,sb).
+                            let l0 = &strat.legs[0];
+                            let cap2 = (|| {
+                                let exp0 = rolled_expiry(store, strat, l0, leg_traded_expiry(cal, cycle, l0.expiry)?);
+                                let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
+                                let xb = l0.exit.bar()?;
+                                let espot = store.day(sd)?.spot_bar(sb)?[3] as i64;
+                                compute_spot_cap(store, espot, sd, sb, xd, xb, adj)
+                            })();
+                            match cap2 {
+                                Some(c2) => {
+                                    truncate_to_cap(&mut seg, c2, store, strat);
+                                    rows.append(&mut seg);
+                                    seg_start = next_minute(store, c2.0, c2.1);
+                                }
+                                None => {
+                                    rows.append(&mut seg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Some(rows)
         }
     }
+}
+
+/// Price every options leg once (single shot, fresh strike) from a forced entry
+/// `(ed, eb)` to its scheduled exit — used for spot-adjustment re-entry segments.
+/// Returns `None` if any leg can't be priced (e.g. non-options leg).
+fn price_legs_segment(
+    store: &DataStore,
+    strat: &Strategy,
+    cycle: NaiveDate,
+    trade_id: u32,
+    ed: NaiveDate,
+    eb: u16,
+) -> Option<Vec<TradeLegRow>> {
+    let cal = store.expiries();
+    let trading = store.trading();
+    let mut rows = Vec::with_capacity(strat.legs.len());
+    for (li, leg) in strat.legs.iter().enumerate() {
+        if leg.segment != Segment::Options {
+            return None; // cascade re-entry is options-only
+        }
+        let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(cal, cycle, leg.expiry)?);
+        let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
+        let exit_bar = leg.exit.bar()?;
+        if (exit_day, exit_bar) < (ed, eb) {
+            return None;
+        }
+        let row = price_one(store, strat, leg, li as u32 + 1, trade_id, expiry, ed, eb, exit_day, exit_bar, None)?;
+        rows.push(row);
+    }
+    Some(rows)
 }
 
 /// Nearest expiry of the leg's type on/after `day` (intraday every-day mode).
