@@ -930,12 +930,23 @@ pub fn run_backtest_aux(
                     break;
                 }
                 trade_id += 1;
-                match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
-                    Some(mut rows) => result.rows.append(&mut rows),
+                let ok = match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
+                    Some(mut rows) => {
+                        result.rows.append(&mut rows);
+                        true
+                    }
                     None => {
                         trade_id -= 1;
                         result.skipped += 1;
+                        false
                     }
+                };
+                // On a data gap (no tradeable entry/expiry here), advance one trading
+                // day and keep scanning — so the segment still shows trades wherever
+                // data IS available, instead of stopping at the first gap.
+                if !ok {
+                    ci += 1;
+                    continue;
                 }
                 // Same-day re-entry chain on leg[0]'s exit day; clamp at segment end.
                 let exit_day = match trading.trading_day_before(lead, l0.exit.days_before_expiry) {
