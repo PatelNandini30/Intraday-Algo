@@ -55,6 +55,10 @@ pub struct OptimSpec {
     pub target_pct: Vec<f64>,
     #[serde(default)]
     pub objective: Objective,
+    /// Optional NIFTY+Midcap overlay — when set, each combo's XLSX gets a
+    /// Combined (Midcap) sheet, identical to the standalone backtest.
+    #[serde(default)]
+    pub midcap: Option<iengine::MidcapConfig>,
 }
 
 /// One expanded parameter combination.
@@ -196,7 +200,15 @@ pub fn master_summary_csv(results: &[ComboResult]) -> String {
 }
 
 /// Run the sweep and write a ZIP with the master summary + per-combo XLSX.
-pub fn run_to_zip(store: &DataStore, spec: &OptimSpec, zip_path: &Path, aux: &AuxStores) -> anyhow::Result<Vec<ComboResult>> {
+/// `midcap_store` (the NIFTY-Midcap overlay index) makes each combo's XLSX carry
+/// a Combined (Midcap) sheet — identical to the standalone backtest export.
+pub fn run_to_zip(
+    store: &DataStore,
+    spec: &OptimSpec,
+    zip_path: &Path,
+    aux: &AuxStores,
+    midcap_store: Option<&DataStore>,
+) -> anyhow::Result<Vec<ComboResult>> {
     let combos = expand(spec);
     // Parallel: each combo yields (label, summary, xlsx bytes).
     let mut computed: Vec<(String, Summary, Vec<u8>)> = combos
@@ -205,7 +217,14 @@ pub fn run_to_zip(store: &DataStore, spec: &OptimSpec, zip_path: &Path, aux: &Au
             let strat = apply(&spec.base, c);
             let res = run_backtest_aux(store, &strat, spec.from, spec.to, aux).ok()?;
             let a = analyze(&res.rows);
-            let bytes = ireport::workbook_bytes(&strat.symbol, &res.rows, &a).ok()?;
+            // Combined sheet when both the overlay config and store are present.
+            let bytes = match (&spec.midcap, midcap_store) {
+                (Some(cfg), Some(ms)) => {
+                    let ov = iengine::compute_overlay(&a, &res.rows, ms, cfg);
+                    ireport::workbook_bytes_overlay(&strat.symbol, &res.rows, &a, &ov).ok()?
+                }
+                _ => ireport::workbook_bytes(&strat.symbol, &res.rows, &a).ok()?,
+            };
             Some((c.label(), a.summary, bytes))
         })
         .collect();
@@ -283,6 +302,7 @@ mod tests {
             sl_pct: vec![30.0, 50.0],
             target_pct: vec![],
             objective: Objective::TotalPnlPct,
+            midcap: None,
         };
         let combos = expand(&spec);
         assert_eq!(combos.len(), 2 * 1 * 2 * 1); // entry×exit×sl×(target=none)

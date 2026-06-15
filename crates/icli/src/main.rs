@@ -310,8 +310,12 @@ fn main() -> anyhow::Result<()> {
             let aux = iengine::AuxStores::open(std::path::Path::new(&data_dir), &ospec.base);
             let n_combos = ioptim::expand(&ospec).len();
             println!("optimizing {} combos for {}…", n_combos, ospec.base.symbol);
+            // Open the Midcap overlay store if the spec configures one.
+            let midcap_store = ospec.midcap.as_ref().and_then(|m| {
+                idata::DataStore::open(std::path::Path::new(&data_dir), &m.symbol).ok()
+            });
             let results = match &out {
-                Some(zip) => ioptim::run_to_zip(&store, &ospec, std::path::Path::new(zip), &aux)?,
+                Some(zip) => ioptim::run_to_zip(&store, &ospec, std::path::Path::new(zip), &aux, midcap_store.as_ref())?,
                 None => ioptim::run(&store, &ospec, &aux),
             };
             println!("ranked {} combos (top 15):", results.len());
