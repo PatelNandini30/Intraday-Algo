@@ -1204,16 +1204,42 @@ fn price_trade(
                 if let Some(adj) = &strat.spot_adjust {
                     if adj.reentry {
                         let max_re = adj.max_reentries.unwrap_or(u32::MAX).min(5000);
+                        let l0 = &strat.legs[0];
+                        // Scheduled boundary of leg[0] — the re-entry chain must carry
+                        // the position through to here (then ROLLOVER / TIME).
+                        let boundary = (|| {
+                            let exp0 = rolled_expiry(store, strat, l0, leg_traded_expiry(cal, cycle, l0.expiry)?).0;
+                            let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
+                            let xb = l0.exit.bar()?;
+                            Some((xd, xb))
+                        })();
                         let mut seg_start = next_minute(store, c.0, c.1);
                         let mut depth = 0;
-                        while let (Some((sd, sb)), true) = (seg_start, depth < max_re) {
-                            depth += 1;
+                        let mut guard = 0u32;
+                        while let Some((sd, sb)) = seg_start {
+                            guard += 1;
+                            if depth >= max_re || guard > 6000 {
+                                break;
+                            }
+                            // Past the scheduled boundary → nothing left to re-enter.
+                            if let Some((bd, bb)) = boundary {
+                                if (sd, sb) > (bd, bb) {
+                                    break;
+                                }
+                            }
                             let mut seg = match price_legs_segment(store, strat, cycle, trade_id, sd, sb) {
                                 Some(s) if !s.is_empty() => s,
-                                _ => break,
+                                // Data gap at this minute (no priceable contract): skip to
+                                // the next available minute and retry, so the position is
+                                // carried to the boundary instead of leaving a hole. A
+                                // gap-skip is NOT counted as a re-entry.
+                                _ => {
+                                    seg_start = next_minute(store, sd, sb);
+                                    continue;
+                                }
                             };
+                            depth += 1;
                             // Breach within this segment from leg[0]'s entry spot at (sd,sb).
-                            let l0 = &strat.legs[0];
                             let cap2 = (|| {
                                 let exp0 = rolled_expiry(store, strat, l0, leg_traded_expiry(cal, cycle, l0.expiry)?).0;
                                 let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
