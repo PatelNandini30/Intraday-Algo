@@ -17,6 +17,7 @@ const CRITERIA = [
   ["strike_type", "Strike Type"], ["closest_premium", "Closest Premium"],
   ["premium_gte", "Premium ≥"], ["premium_lte", "Premium ≤"], ["premium_range", "Premium Range"],
   ["straddle_width", "Straddle Width"], ["pct_of_atm", "% of ATM"], ["atm_straddle_prem_pct", "ATM Straddle Premium %"],
+  ["synthetic_future", "Synthetic Future"],
 ];
 const STRIKE_TYPES = (() => {
   const a = [];
@@ -33,7 +34,11 @@ const newLeg = (opt = "Ce", side = "Sell") => ({
   slOn: false, slBasis: "Pct", slVal: 30,
   tgtOn: false, tgtBasis: "Pct", tgtVal: 40,
   trOn: false, trBasis: "Pct", trTrigger: 20, trTrail: 10,
-  reOn: false, reMax: 1, reFresh: true,
+  slbOn: false, slbBasis: "Pct", slbVal: 30, slbBuf: 1,
+  beOn: false, beBasis: "Pct", beVal: 20,
+  reOn: false, reSlCount: 1, reMode: "Asap", reFresh: true,
+  reTgtOn: false, reTgtCount: 1, reTgtMode: "Asap",
+  strikeGap: 0, bufOn: false, bufPct: 0,
 });
 
 function buildStrike(l) {
@@ -50,6 +55,7 @@ function buildStrike(l) {
     case "straddle_width": return { StraddleWidth: { mult: Number(l.mult), dir: Number(l.dir) } };
     case "pct_of_atm": return { PctOfAtm: { pct: Number(l.pct), dir: Number(l.dir) } };
     case "atm_straddle_prem_pct": return { AtmStraddlePremPct: Number(l.pct) };
+    case "synthetic_future": return "SyntheticFuture";
     default: return "Atm";
   }
 }
@@ -63,8 +69,18 @@ function buildStrategy(s) {
       sl: l.slOn ? { basis: l.slBasis, value: Number(l.slVal) } : null,
       target: l.tgtOn ? { basis: l.tgtBasis, value: Number(l.tgtVal) } : null,
       trail: l.trOn ? { basis: l.trBasis, trigger: Number(l.trTrigger), trail: Number(l.trTrail) } : null,
+      sl_buffer: l.slbOn ? { basis: l.slbBasis, value: Number(l.slbVal), buffer_pct: Number(l.slbBuf) } : null,
+      breakeven: l.beOn ? { basis: l.beBasis, trigger: Number(l.beVal) } : null,
     },
-    re_entry: l.reOn ? { max: Number(l.reMax), fresh: l.reFresh } : null,
+    re_entry: (l.reOn || l.reTgtOn) ? {
+      fresh: l.reFresh,
+      sl_count: l.reOn ? Number(l.reSlCount) : 0,
+      sl_mode: l.reMode,
+      target_count: l.reTgtOn ? Number(l.reTgtCount) : 0,
+      target_mode: l.reTgtMode,
+    } : null,
+    strike_gap: Number(l.strikeGap) || 0,
+    strike_buffer: l.bufOn ? { pct: Number(l.bufPct) } : null,
   }));
   const overall = (s.ovSlOn || s.ovTgtOn) ? {
     sl: s.ovSlOn ? { basis: s.ovBasis, value: Number(s.ovSlVal) } : null,
@@ -72,9 +88,9 @@ function buildStrategy(s) {
   } : null;
   const fixed = s.fixedDates || [];
   const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
-  const spot_adjust = s.saOn ? { dir: s.saDir, basis: s.saBasis, value: Number(s.saVal) } : null;
+  const spot_adjust = s.saOn ? { dir: s.saDir, basis: s.saBasis, value: Number(s.saVal), reentry: !!s.saReentry } : null;
   const rollover_min_days = s.rollOn ? Number(s.rollMinDays) : null;
-  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, legs };
+  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, square_off: s.squareOff, legs };
 }
 
 const Seg = ({ value, onChange, options, cls2 = "" }) => (
@@ -89,11 +105,14 @@ const Toggle = ({ on, set, label }) => (
     <span className="sw" /> {label}
   </span>
 );
-const Basis = ({ v, on, pts = true }) => (
+const Basis = ({ v, on, pts = true, ul = false }) => (
   <select value={v} onChange={(e) => on(e.target.value)}>
     <option value="Pct">%</option>{pts && <option value="Points">pts</option>}
+    {ul && <option value="UnderlyingPct">spot %</option>}
+    {ul && <option value="UnderlyingPts">spot pts</option>}
   </select>
 );
+const RE_MODES = [["Asap", "ASAP"], ["AsapRev", "ASAP Reverse"], ["Momentum", "Momentum"], ["MomentumRev", "Momentum Rev"], ["Lazy", "Lazy"]];
 
 function StrikeCriteria({ leg, u }) {
   return (
@@ -149,13 +168,28 @@ function LegCard({ leg, idx, set, remove }) {
         <div className="lc-adv">
           <div className="lc-advrow">
             <Toggle on={leg.tgtOn} set={(v) => u({ tgtOn: v })} label="Target Profit" />
-            {leg.tgtOn && <span className="sub-inline"><Basis v={leg.tgtBasis} on={(x) => u({ tgtBasis: x })} /><input type="number" value={leg.tgtVal} onChange={(e) => u({ tgtVal: e.target.value })} /></span>}
+            {leg.tgtOn && <span className="sub-inline"><Basis v={leg.tgtBasis} on={(x) => u({ tgtBasis: x })} ul /><input type="number" value={leg.tgtVal} onChange={(e) => u({ tgtVal: e.target.value })} /></span>}
             <Toggle on={leg.slOn} set={(v) => u({ slOn: v })} label="Stop Loss" />
-            {leg.slOn && <span className="sub-inline"><Basis v={leg.slBasis} on={(x) => u({ slBasis: x })} /><input type="number" value={leg.slVal} onChange={(e) => u({ slVal: e.target.value })} /></span>}
+            {leg.slOn && <span className="sub-inline"><Basis v={leg.slBasis} on={(x) => u({ slBasis: x })} ul /><input type="number" value={leg.slVal} onChange={(e) => u({ slVal: e.target.value })} /></span>}
             <Toggle on={leg.trOn} set={(v) => u({ trOn: v })} label="Trail SL" />
             {leg.trOn && <span className="sub-inline"><Basis v={leg.trBasis} on={(x) => u({ trBasis: x })} /><input type="number" value={leg.trTrigger} onChange={(e) => u({ trTrigger: e.target.value })} title="trigger" /><input type="number" value={leg.trTrail} onChange={(e) => u({ trTrail: e.target.value })} title="move" /></span>}
+          </div>
+          <div className="lc-advrow">
+            <Toggle on={leg.slbOn} set={(v) => u({ slbOn: v })} label="SL + Buffer" />
+            {leg.slbOn && <span className="sub-inline"><Basis v={leg.slbBasis} on={(x) => u({ slbBasis: x })} /><input type="number" value={leg.slbVal} onChange={(e) => u({ slbVal: e.target.value })} title="SL level" /><input type="number" step="0.1" value={leg.slbBuf} onChange={(e) => u({ slbBuf: e.target.value })} title="buffer %" /></span>}
+            <Toggle on={leg.beOn} set={(v) => u({ beOn: v })} label="Breakeven" />
+            {leg.beOn && <span className="sub-inline"><Basis v={leg.beBasis} on={(x) => u({ beBasis: x })} /><input type="number" value={leg.beVal} onChange={(e) => u({ beVal: e.target.value })} title="trigger" /></span>}
+          </div>
+          <div className="lc-advrow">
             <Toggle on={leg.reOn} set={(v) => u({ reOn: v })} label="Re-entry on SL" />
-            {leg.reOn && <span className="sub-inline"><input type="number" min="1" value={leg.reMax} onChange={(e) => u({ reMax: e.target.value })} title="count" /><select value={leg.reFresh ? "1" : "0"} onChange={(e) => u({ reFresh: e.target.value === "1" })}><option value="1">fresh</option><option value="0">fixed</option></select></span>}
+            {leg.reOn && <span className="sub-inline"><input type="number" min="1" value={leg.reSlCount} onChange={(e) => u({ reSlCount: e.target.value })} title="count" /><select value={leg.reMode} onChange={(e) => u({ reMode: e.target.value })}>{RE_MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select><select value={leg.reFresh ? "1" : "0"} onChange={(e) => u({ reFresh: e.target.value === "1" })}><option value="1">fresh</option><option value="0">fixed</option></select></span>}
+            <Toggle on={leg.reTgtOn} set={(v) => u({ reTgtOn: v })} label="Re-entry on Target" />
+            {leg.reTgtOn && <span className="sub-inline"><input type="number" min="1" value={leg.reTgtCount} onChange={(e) => u({ reTgtCount: e.target.value })} title="count" /><select value={leg.reTgtMode} onChange={(e) => u({ reTgtMode: e.target.value })}>{RE_MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select></span>}
+          </div>
+          <div className="lc-advrow">
+            <div className="fld"><span className="field-label">Strike gap (0=auto)</span><input type="number" value={leg.strikeGap} onChange={(e) => u({ strikeGap: e.target.value })} style={{ width: 90 }} /></div>
+            <Toggle on={leg.bufOn} set={(v) => u({ bufOn: v })} label="Strike Buffer %" />
+            {leg.bufOn && <span className="sub-inline"><input type="number" step="0.1" value={leg.bufPct} onChange={(e) => u({ bufPct: e.target.value })} title="buffer %" /></span>}
           </div>
         </div>
       </div>
@@ -170,8 +204,9 @@ const DEFAULT = {
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
-  saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1,
+  saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false,
   rollOn: false, rollMinDays: 2,
+  squareOff: "Partial",
   fixedDates: [],
   legs: [newLeg("Ce", "Sell")],
 };
@@ -348,9 +383,14 @@ export default function App() {
               <div style={{ marginTop: 10 }}>
                 <select value={s.ovBasis} onChange={(e) => u({ ovBasis: e.target.value })}>
                   <option value="PremiumPct">% of Premium</option><option value="Points">Points (Max Loss / Profit)</option>
+                  <option value="UnderlyingPts">Underlying pts</option><option value="UnderlyingPct">Underlying %</option>
                 </select>
               </div>
             )}
+            <div className="lc-advrow" style={{ marginTop: 12 }}>
+              <span className="field-label">Square-off on leg SL/Target</span>
+              <Seg value={s.squareOff} onChange={(v) => u({ squareOff: v })} options={[["Partial", "Partial"], ["Complete", "Complete"]]} />
+            </div>
           </div>
 
           <div className="card">
@@ -361,6 +401,7 @@ export default function App() {
                 <Seg value={s.saDir} onChange={(v) => u({ saDir: v })} options={[["Rise", "Rise"], ["Fall", "Fall"], ["Both", "Both"]]} />
                 <input type="number" step="0.1" value={s.saVal} onChange={(e) => u({ saVal: e.target.value })} />
                 <Basis v={s.saBasis} on={(x) => u({ saBasis: x })} />
+                <Toggle on={s.saReentry} set={(v) => u({ saReentry: v })} label="re-enter" />
               </span>)}
             </div>
             <div className="lc-advrow" style={{ marginTop: 8 }}>
