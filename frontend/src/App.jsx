@@ -38,8 +38,15 @@ const newLeg = (opt = "Ce", side = "Sell") => ({
   beOn: false, beBasis: "Pct", beVal: 20,
   reOn: false, reSlCount: 1, reMode: "Asap", reFresh: true,
   reTgtOn: false, reTgtCount: 1, reTgtMode: "Asap",
+  lazyOpt: "Pe", lazySide: "Buy", lazyStrike: "ATM",
   strikeGap: 0, bufOn: false, bufPct: 0,
 });
+
+const strikeTypeJSON = (t) => {
+  if (t === "ATM") return "Atm";
+  const [k, n] = t.split(" ");
+  return k === "OTM" ? { Otm: Number(n) } : { Itm: Number(n) };
+};
 
 function buildStrike(l) {
   switch (l.criteria) {
@@ -78,6 +85,9 @@ function buildStrategy(s) {
       sl_mode: l.reMode,
       target_count: l.reTgtOn ? Number(l.reTgtCount) : 0,
       target_mode: l.reTgtMode,
+      ...((l.reMode === "Lazy" || l.reTgtMode === "Lazy") ? {
+        lazy_opt: l.lazyOpt, lazy_side: l.lazySide, lazy_strike: strikeTypeJSON(l.lazyStrike),
+      } : {}),
     } : null,
     strike_gap: Number(l.strikeGap) || 0,
     strike_buffer: l.bufOn ? { pct: Number(l.bufPct) } : null,
@@ -186,6 +196,16 @@ function LegCard({ leg, idx, set, remove }) {
             <Toggle on={leg.reTgtOn} set={(v) => u({ reTgtOn: v })} label="Re-entry on Target" />
             {leg.reTgtOn && <span className="sub-inline"><input type="number" min="1" value={leg.reTgtCount} onChange={(e) => u({ reTgtCount: e.target.value })} title="count" /><select value={leg.reTgtMode} onChange={(e) => u({ reTgtMode: e.target.value })}>{RE_MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select></span>}
           </div>
+          {(leg.reMode === "Lazy" || leg.reTgtMode === "Lazy") && (
+            <div className="lc-advrow">
+              <span className="field-label">Lazy leg</span>
+              <span className="sub-inline">
+                <Seg value={leg.lazyOpt} onChange={(v) => u({ lazyOpt: v })} options={[["Ce", "Call"], ["Pe", "Put"]]} />
+                <Seg cls2="bs" value={leg.lazySide} onChange={(v) => u({ lazySide: v })} options={[["Buy", "BUY"], ["Sell", "SELL"]]} />
+                <select value={leg.lazyStrike} onChange={(e) => u({ lazyStrike: e.target.value })}>{STRIKE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}</select>
+              </span>
+            </div>
+          )}
           <div className="lc-advrow">
             <div className="fld"><span className="field-label">Strike gap (0=auto)</span><input type="number" value={leg.strikeGap} onChange={(e) => u({ strikeGap: e.target.value })} style={{ width: 90 }} /></div>
             <Toggle on={leg.bufOn} set={(v) => u({ bufOn: v })} label="Strike Buffer %" />

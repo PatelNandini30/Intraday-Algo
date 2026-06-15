@@ -168,6 +168,13 @@ pub struct ReEntry {
     pub target_count: Option<u32>,
     #[serde(default)]
     pub target_mode: Option<ReMode>,
+    /// LAZY re-entry leg overrides (a distinct leg entered on the lazy trigger).
+    #[serde(default)]
+    pub lazy_opt: Option<OptType>,
+    #[serde(default)]
+    pub lazy_side: Option<PosSide>,
+    #[serde(default)]
+    pub lazy_strike: Option<StrikeMode>,
 }
 
 impl ReEntry {

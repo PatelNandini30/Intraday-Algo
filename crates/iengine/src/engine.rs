@@ -972,6 +972,8 @@ fn price_trade(
     let trading = store.trading();
 
     // Spot-adjustment cap (whole-trade exit on underlying breach), from leg[0].
+    // When a Midcap overlay store is present, the EARLIEST of the NIFTY breach
+    // and the Midcap breach wins (EOD engine_rust.py:2622-2634).
     let spot_cap = strat.spot_adjust.as_ref().and_then(|adj| {
         let l0 = &strat.legs[0];
         let exp0 = leg_traded_expiry(cal, cycle, l0.expiry)?;
@@ -983,7 +985,15 @@ fn price_trade(
         let eb = l0.entry.bar()?;
         let xb = l0.exit.bar()?;
         let espot = store.day(ed)?.spot_bar(eb)?[3] as i64;
-        compute_spot_cap(store, espot, ed, eb, xd, xb, adj)
+        let nifty_cap = compute_spot_cap(store, espot, ed, eb, xd, xb, adj);
+        let midcap_cap = aux.midcap100.as_ref().and_then(|ms| {
+            let mspot = ms.day(ed)?.spot_bar(eb)?[3] as i64;
+            compute_spot_cap(ms, mspot, ed, eb, xd, xb, adj)
+        });
+        match (nifty_cap, midcap_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     });
 
     match &strat.overall {
@@ -1277,11 +1287,15 @@ fn price_leg(
     let mut forced_strike: Option<i64> = cached_fixed;
     let mut first = true;
     let mut cur_side = leg.side;
+    let mut cur_opt = leg.opt_type;
+    let mut cur_strike = leg.strike;
     let mut rows = Vec::new();
 
     loop {
         let mut cleg = *leg;
         cleg.side = cur_side;
+        cleg.opt_type = cur_opt;
+        cleg.strike = cur_strike;
         // First entry: use the rollover-fixed strike if cached; re-entries follow
         // the re-entry fresh/fixed flag.
         let use_forced = if first { forced_strike } else if fresh { None } else { forced_strike };
@@ -1341,7 +1355,16 @@ fn price_leg(
             Some((nd, nb)) if (nd, nb) <= (exit_day, exit_bar) => {
                 entry_day = nd;
                 entry_bar = nb;
-                cur_side = if mode.is_reverse() { opposite_side(cur_side) } else { leg.side };
+                if mode == crate::strategy::ReMode::Lazy {
+                    // LAZY: enter the configured lazy leg (opt/side/strike overrides).
+                    cur_opt = re.and_then(|r| r.lazy_opt).unwrap_or(leg.opt_type);
+                    cur_side = re.and_then(|r| r.lazy_side).unwrap_or(leg.side);
+                    cur_strike = re.and_then(|r| r.lazy_strike).unwrap_or(leg.strike);
+                } else {
+                    cur_side = if mode.is_reverse() { opposite_side(cur_side) } else { leg.side };
+                    cur_opt = leg.opt_type;
+                    cur_strike = leg.strike;
+                }
             }
             _ => break,
         }
@@ -2016,7 +2039,7 @@ mod tests {
             entry: TimingSpec { days_before_expiry: 0, minute_of_day: 9 * 60 + 16 }, // bar 1
             exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 }, // bar 360
             stop: StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None, sl_buffer: None, breakeven: None },
-            re_entry: Some(ReEntry { max: 1, fresh: true, sl_count: None, sl_mode: None, target_count: None, target_mode: None }),
+            re_entry: Some(ReEntry { max: 1, fresh: true, sl_count: None, sl_mode: None, target_count: None, target_mode: None, lazy_opt: None, lazy_side: None, lazy_strike: None }),
             ul_hypothetical: false, ul_cost: 0.0,
             strike_gap: 0.0, strike_buffer: None,
         };
