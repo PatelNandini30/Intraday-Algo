@@ -65,6 +65,9 @@ pub enum ExitReason {
     /// Square-off COMPLETE: collateral exit forced by another leg's SL/target.
     CompleteStopLoss,
     CompleteTarget,
+    /// Filter/segment window ended before the trade's natural expiry — the open
+    /// trade is squared off on the segment's last trading day; no re-entry after.
+    FilterEnd,
 }
 
 /// One priced leg of one trade.
@@ -838,6 +841,37 @@ fn truncate_to_cap(rows: &mut [TradeLegRow], cap: (NaiveDate, u16), store: &Data
     }
 }
 
+/// Force every still-open (Time-exit) leg to square off on `day` — used when a
+/// filter/segment window ends before the trade's natural expiry. Each leg exits
+/// at its OWN scheduled exit minute on the segment's last trading day; legs that
+/// already closed earlier (SL/target, or on/before `day`) are left untouched.
+fn clamp_rows_to_filter_end(rows: &mut [TradeLegRow], day: NaiveDate, store: &DataStore, strat: &Strategy) {
+    for r in rows.iter_mut() {
+        if r.exit_reason != ExitReason::Time {
+            continue; // an earlier stop already won
+        }
+        if r.exit_date <= day {
+            continue; // already exits within the segment window
+        }
+        let cb = r.exit_minute - idata::types::SESSION_START_MIN;
+        let exp = to_days(r.expiry);
+        if let Some(snap) = store.day(day) {
+            if let Some(b) = snap.contract_bar(exp, r.strike_x100, r.opt, cb) {
+                let raw = b.close as i64;
+                r.raw_exit_x100 = raw;
+                r.exit_x100 = apply_slippage(raw, r.side, false, strat.slippage_pct);
+                r.net_pnl_x100 = match r.side {
+                    PosSide::Sell => r.entry_x100 - r.exit_x100,
+                    PosSide::Buy => r.exit_x100 - r.entry_x100,
+                };
+                r.exit_date = day;
+                r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
+                r.exit_reason = ExitReason::FilterEnd;
+            }
+        }
+    }
+}
+
 /// Run a backtest over `[from, to]` (options-only; no aux stores).
 pub fn run_backtest(
     store: &DataStore,
@@ -884,8 +918,11 @@ pub fn run_backtest_aux(
     // Rollover fixed-strike cache (per leg), persists across the run's trades.
     let mut fixed_strikes: Vec<Option<i64>> = vec![None; strat.legs.len()];
 
-    // Fixed-entry date-RANGE segments (EOD chain): enter on each segment's first
-    // trading day; if rollover is on, chain same-day re-entries until segment end.
+    // Fixed-entry date-RANGE segments (EOD chain): take ALL trades inside each
+    // segment — enter on the segment's first trading day, then chain a same-day
+    // re-entry on every exit day until the window ends. The trade open at the
+    // segment boundary is squared off on the last trading day (FilterEnd); there
+    // is no re-entry once the filter window ends.
     let segments: Vec<(NaiveDate, NaiveDate)> =
         strat.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default();
     if !segments.is_empty() {
@@ -930,32 +967,36 @@ pub fn run_backtest_aux(
                     break;
                 }
                 trade_id += 1;
-                let ok = match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
-                    Some(mut rows) => {
-                        result.rows.append(&mut rows);
-                        true
-                    }
+                let mut rows = match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
+                    Some(r) => r,
                     None => {
+                        // On a data gap (no tradeable entry/expiry here), advance one
+                        // trading day and keep scanning — so the segment still shows
+                        // trades wherever data IS available, not stopping at the gap.
                         trade_id -= 1;
                         result.skipped += 1;
-                        false
+                        ci += 1;
+                        continue;
                     }
                 };
-                // On a data gap (no tradeable entry/expiry here), advance one trading
-                // day and keep scanning — so the segment still shows trades wherever
-                // data IS available, instead of stopping at the first gap.
-                if !ok {
-                    ci += 1;
-                    continue;
-                }
-                // Same-day re-entry chain on leg[0]'s exit day; clamp at segment end.
+                // leg[0]'s natural (DTE-scheduled) exit day drives the re-entry chain.
                 let exit_day = match trading.trading_day_before(lead, l0.exit.days_before_expiry) {
                     Some(d) => d,
-                    None => break,
+                    None => {
+                        result.rows.append(&mut rows);
+                        break;
+                    }
                 };
+                // If the trade would run PAST the segment/filter window, square it off
+                // on the segment's last trading day ("exit when filter ends") and stop
+                // — no re-entry after the filter ends.
                 if exit_day > last_in_seg {
-                    break; // clamped — no further re-entries
+                    clamp_rows_to_filter_end(&mut rows, last_in_seg, store, strat);
+                    result.rows.append(&mut rows);
+                    break;
                 }
+                result.rows.append(&mut rows);
+                // Same-day re-entry chain on leg[0]'s exit day (entirely within window).
                 let ni = days.partition_point(|d| *d < exit_day);
                 ci = if ni <= ci { ci + 1 } else { ni }; // avoid same-day infinite loop
             }

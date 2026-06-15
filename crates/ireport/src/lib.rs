@@ -44,6 +44,7 @@ fn reason_str(r: ExitReason) -> &'static str {
         ExitReason::SpotAdjust => "SPOT ADJ",
         ExitReason::CompleteStopLoss => "COMPLETE SL",
         ExitReason::CompleteTarget => "COMPLETE TGT",
+        ExitReason::FilterEnd => "FILTER END",
     }
 }
 

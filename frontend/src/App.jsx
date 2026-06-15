@@ -295,7 +295,7 @@ export default function App() {
     setBusy(true); setErr(null); setRes(null); setOverlay(null);
     try {
       const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
-      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: (s.saOn && s.msaOn) ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
+      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: s.msaOn ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
       const r = await fetch("/backtest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const data = await r.json();
@@ -307,7 +307,7 @@ export default function App() {
   async function exportXlsx() {
     try {
       const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
-      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: (s.saOn && s.msaOn) ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
+      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: s.msaOn ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
       const r = await fetch("/backtest/xlsx", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const blob = await r.blob();

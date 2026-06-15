@@ -238,6 +238,7 @@ fn reason_label(r: iengine::ExitReason) -> &'static str {
         SpotAdjust => "SPOT ADJ",
         CompleteStopLoss => "COMPLETE SL",
         CompleteTarget => "COMPLETE TGT",
+        FilterEnd => "FILTER END",
     }
 }
 
