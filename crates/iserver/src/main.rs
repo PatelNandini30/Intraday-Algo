@@ -186,6 +186,28 @@ async fn export_xlsx_ep(
         let aux = AuxStores::open(&data_dir, &req.strategy);
         let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
         let a = analyze(&res.rows);
+        // Include the Combined (Midcap) sheet when both NIFTY + Midcap are selected.
+        if let Some(mc) = &req.midcap {
+            use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
+            let mode = if mc.mode.eq_ignore_ascii_case("hypothetical") {
+                MidcapMode::Hypothetical
+            } else {
+                MidcapMode::Spot
+            };
+            let pos = if mc.position.eq_ignore_ascii_case("buy") {
+                idata::PosSide::Buy
+            } else {
+                idata::PosSide::Sell
+            };
+            if let Ok(mstore) = DataStore::open(&data_dir, &mc.symbol) {
+                let cfg = MidcapConfig {
+                    symbol: mc.symbol.clone(),
+                    legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: mc.cost }],
+                };
+                let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
+                return ireport::workbook_bytes_overlay(&req.strategy.symbol, &res.rows, &a, &ov);
+            }
+        }
         ireport::workbook_bytes(&req.strategy.symbol, &res.rows, &a)
     })
     .await

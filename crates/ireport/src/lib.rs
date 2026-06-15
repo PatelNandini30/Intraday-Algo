@@ -125,6 +125,21 @@ pub fn workbook_bytes(symbol: &str, rows: &[TradeLegRow], analysis: &Analysis) -
     Ok(wb.save_to_buffer()?)
 }
 
+/// Build the workbook in memory including a Combined (Midcap overlay) sheet.
+pub fn workbook_bytes_overlay(
+    symbol: &str,
+    rows: &[TradeLegRow],
+    analysis: &Analysis,
+    overlay: &Overlay,
+) -> Result<Vec<u8>> {
+    let mut wb = Workbook::new();
+    write_summary_sheet(&mut wb, symbol, analysis)?;
+    write_trade_sheet(&mut wb, symbol, rows, analysis)?;
+    write_patch_sheet(&mut wb, analysis)?;
+    write_combined_sheet(&mut wb, overlay)?;
+    Ok(wb.save_to_buffer()?)
+}
+
 /// Write the workbook directly to a path (streamed by the library).
 pub fn write_workbook(
     path: &std::path::Path,

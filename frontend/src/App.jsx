@@ -306,6 +306,7 @@ export default function App() {
   async function exportXlsx() {
     try {
       const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
+      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost) };
       const r = await fetch("/backtest/xlsx", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const blob = await r.blob();
@@ -611,10 +612,29 @@ export default function App() {
               </table>
             )}
             {tab === "combined" && overlay && (
-              <table>
-                <thead><tr><th>Entry</th><th>NIFTY %</th><th>Midcap %</th><th>Combined %</th><th>Comb Cum</th><th>Comb Live DD</th></tr></thead>
+              <table className="tradesheet">
+                <thead><tr>
+                  <th>#</th><th>Entry</th><th>Exit</th><th>NIFTY %</th>
+                  <th>Mid Entry</th><th>Mid Exit</th><th>Days</th><th>Roll %</th>
+                  <th>Midcap %</th><th>Mid MAE</th><th>Mid MFE</th>
+                  <th>Combined %</th><th>Final MAE</th><th>Cumulative</th><th>Peak</th>
+                  <th>% DD</th><th>Lowest NAV</th><th>Live DD</th>
+                </tr></thead>
                 <tbody>{overlay.trades.map((c, i) => (
-                  <tr key={i}><td>{c.entry}</td><td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td><td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td><td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td><td>{num(c.combined_cumulative)}</td><td className="neg">{num(c.combined_live_dd)}%</td></tr>
+                  <tr key={i}>
+                    <td>{c.trade_id ?? i + 1}</td><td>{c.entry}</td><td>{c.exit}</td>
+                    <td className={cls(c.nifty_pnl_pct)}>{num(c.nifty_pnl_pct)}%</td>
+                    <td>{num(c.midcap_entry_spot, 0)}</td><td>{num(c.midcap_exit_spot, 0)}</td>
+                    <td>{c.midcap_no_of_days}</td><td>{num(c.midcap_rollover_pct)}</td>
+                    <td className={cls(c.midcap_leg_pnl_pct)}>{num(c.midcap_leg_pnl_pct)}%</td>
+                    <td className="neg">{num(c.midcap_mae)}%</td><td className="pos">{num(c.midcap_mfe)}%</td>
+                    <td className={cls(c.combined_net_pct)}>{num(c.combined_net_pct)}%</td>
+                    <td className="neg">{num(c.combined_final_mae)}%</td>
+                    <td>{num(c.combined_cumulative)}</td><td>{num(c.combined_peak)}</td>
+                    <td className="neg">{num(c.combined_dd_pct)}%</td>
+                    <td>{num(c.combined_lowest_nav)}</td>
+                    <td className="neg">{num(c.combined_live_dd)}%</td>
+                  </tr>
                 ))}</tbody>
               </table>
             )}
