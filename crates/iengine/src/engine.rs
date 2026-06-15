@@ -947,6 +947,7 @@ pub fn run_backtest_aux(
             let mut ci = days.partition_point(|d| *d < lo);
             let mut guard = 0;
             let mut prev_cycle: Option<NaiveDate> = None;
+            let mut prev_exit: Option<(NaiveDate, u16)> = None;
             while ci < days.len() && guard < 5000 {
                 guard += 1;
                 let current_entry = days[ci];
@@ -983,8 +984,14 @@ pub fn run_backtest_aux(
                 if lead > last_day {
                     break;
                 }
+                // A chained re-entry landing on the prior exit day opens at the
+                // prior exit minute (same-minute roll), not the configured entry bar.
+                let bar_override = match prev_exit {
+                    Some((pd, pb)) if pd == current_entry => Some(pb),
+                    _ => None,
+                };
                 trade_id += 1;
-                let mut rows = match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
+                let mut rows = match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), bar_override, &mut fixed_strikes) {
                     Some(r) => r,
                     None => {
                         // On a data gap (no tradeable entry/expiry here), advance one
@@ -997,6 +1004,9 @@ pub fn run_backtest_aux(
                     }
                 };
                 prev_cycle = Some(cycle);
+                if let Some((d, m)) = rows.iter().map(|r| (r.exit_date, r.exit_minute)).max() {
+                    prev_exit = Some((d, m - idata::types::SESSION_START_MIN));
+                }
                 // leg[0]'s natural (DTE-scheduled) exit day drives the re-entry chain.
                 let exit_day = match trading.trading_day_before(lead, l0.exit.days_before_expiry) {
                     Some(d) => d,
@@ -1046,7 +1056,7 @@ pub fn run_backtest_aux(
                 continue;
             }
             trade_id += 1;
-            match price_trade(store, strat, aux, cycle, trade_id, Some(d), &mut fixed_strikes) {
+            match price_trade(store, strat, aux, cycle, trade_id, Some(d), None, &mut fixed_strikes) {
                 Some(mut rows) => result.rows.append(&mut rows),
                 None => {
                     trade_id -= 1;
@@ -1065,6 +1075,7 @@ pub fn run_backtest_aux(
     if strat.rollover_reentry {
         let l0 = &strat.legs[0];
         let roll_cycles = cycle_expiries(store, l0);
+        let mut prev_exit: Option<(NaiveDate, u16)> = None;
         for w in roll_cycles.windows(2) {
             let (e_k, e_next) = (w[0], w[1]);
             if e_next > last_day {
@@ -1083,15 +1094,24 @@ pub fn run_backtest_aux(
                     continue;
                 }
             }
+            // On a continuous roll, the new contract opens at the prior cycle's
+            // exit minute when they fall on the same trading day.
+            let bar_override = match prev_exit {
+                Some((pd, pb)) if pd == entry_day => Some(pb),
+                _ => None,
+            };
             trade_id += 1;
             // Cycle anchor = the next expiry → traded contract & exit anchor to it;
             // entry_override forces entry onto E_k.
-            match price_trade(store, strat, aux, e_next, trade_id, Some(entry_day), &mut fixed_strikes) {
+            match price_trade(store, strat, aux, e_next, trade_id, Some(entry_day), bar_override, &mut fixed_strikes) {
                 Some(mut rows) => {
                     for r in rows.iter_mut() {
                         if r.exit_reason == ExitReason::Time {
                             r.exit_reason = ExitReason::Rollover; // scheduled exit = roll boundary
                         }
+                    }
+                    if let Some((d, m)) = rows.iter().map(|r| (r.exit_date, r.exit_minute)).max() {
+                        prev_exit = Some((d, m - idata::types::SESSION_START_MIN));
                     }
                     result.rows.append(&mut rows);
                 }
@@ -1105,6 +1125,10 @@ pub fn run_backtest_aux(
     }
 
     // Normal DTE-scheduled mode.
+    // Track the previous trade's exit (day, bar) so a re-entry scheduled on the
+    // SAME day as the prior exit opens at the EXIT minute, not the configured
+    // entry minute (user: "the time trade exited same time it should re enter").
+    let mut prev_exit: Option<(NaiveDate, u16)> = None;
     for cycle in cycles {
         // leg[0]'s actually-traded expiry gates the trade window + coverage.
         let lead_expiry = match leg_traded_expiry(cal, cycle, strat.legs[0].expiry) {
@@ -1129,9 +1153,26 @@ pub fn run_backtest_aux(
             }
         }
 
+        // When this trade's scheduled entry day equals the previous trade's exit
+        // day, force its entry bar to the previous exit bar (same-minute roll).
+        let bar_override = match prev_exit {
+            Some((pd, pb)) if pd == anchor => Some(pb),
+            _ => None,
+        };
+
         trade_id += 1;
-        match price_trade(store, strat, aux, cycle, trade_id, None, &mut fixed_strikes) {
-            Some(mut rows) => result.rows.append(&mut rows),
+        match price_trade(store, strat, aux, cycle, trade_id, None, bar_override, &mut fixed_strikes) {
+            Some(mut rows) => {
+                // Trade is flat only once every leg has exited: take the latest exit.
+                if let Some((d, m)) = rows
+                    .iter()
+                    .map(|r| (r.exit_date, r.exit_minute))
+                    .max()
+                {
+                    prev_exit = Some((d, m - idata::types::SESSION_START_MIN));
+                }
+                result.rows.append(&mut rows);
+            }
             None => {
                 trade_id -= 1;
                 result.skipped += 1;
@@ -1151,6 +1192,7 @@ fn price_trade(
     cycle: NaiveDate,
     trade_id: u32,
     entry_override: Option<NaiveDate>,
+    entry_bar_override: Option<u16>,
     fixed_strikes: &mut [Option<i64>],
 ) -> Option<Vec<TradeLegRow>> {
     let cal = store.expiries();
@@ -1167,7 +1209,7 @@ fn price_trade(
             None => trading.trading_day_before(exp0, l0.entry.days_before_expiry)?,
         };
         let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
-        let eb = l0.entry.bar()?;
+        let eb = entry_bar_override.unwrap_or(l0.entry.bar()?);
         let xb = l0.exit.bar()?;
         let espot = store.day(ed)?.spot_bar(eb)?[3] as i64;
         let nifty_cap = compute_spot_cap(store, espot, ed, eb, xd, xb, adj);
@@ -1182,22 +1224,22 @@ fn price_trade(
     });
 
     match &strat.overall {
-        Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id, entry_override),
+        Some(ov) => price_trade_overall(store, strat, ov, cycle, trade_id, entry_override, entry_bar_override),
         None => {
             let mut rows = Vec::with_capacity(strat.legs.len());
             for (li, leg) in strat.legs.iter().enumerate() {
                 let id = li as u32 + 1;
                 let priced = match leg.segment {
-                    Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle, entry_override, fixed_strikes),
+                    Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle, entry_override, entry_bar_override, fixed_strikes),
                     Segment::Futures => aux
                         .futures
                         .as_ref()
-                        .and_then(|fs| price_underlying_leg(store, fs, strat, leg, id, trade_id, cycle, entry_override))
+                        .and_then(|fs| price_underlying_leg(store, fs, strat, leg, id, trade_id, cycle, entry_override, entry_bar_override))
                         .map(|r| vec![r]),
                     Segment::Midcap100 => aux
                         .midcap100
                         .as_ref()
-                        .and_then(|ms| price_underlying_leg(store, ms, strat, leg, id, trade_id, cycle, entry_override))
+                        .and_then(|ms| price_underlying_leg(store, ms, strat, leg, id, trade_id, cycle, entry_override, entry_bar_override))
                         .map(|r| vec![r]),
                 };
                 match priced {
@@ -1470,6 +1512,7 @@ fn price_leg(
     trade_id: u32,
     cycle: NaiveDate,
     entry_override: Option<NaiveDate>,
+    entry_bar_override: Option<u16>,
     fixed_strikes: &mut [Option<i64>],
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
@@ -1483,7 +1526,12 @@ fn price_leg(
         Some(d) => d,
         None => trading.trading_day_before(entry_anchor, leg.entry.days_before_expiry)?,
     };
-    let mut entry_bar = leg.entry.bar()?;
+    // Rolled re-entry opens at the prior trade's exit minute when supplied; the
+    // leg-internal re-entry loop overwrites this for SL/target re-entries.
+    let mut entry_bar = match entry_bar_override {
+        Some(b) => b,
+        None => leg.entry.bar()?,
+    };
     if exit_day < entry_day {
         return None;
     }
@@ -1795,6 +1843,7 @@ fn price_underlying_leg(
     trade_id: u32,
     cycle: NaiveDate,
     entry_override: Option<NaiveDate>,
+    entry_bar_override: Option<u16>,
 ) -> Option<TradeLegRow> {
     let expiry = leg_traded_expiry(main.expiries(), cycle, leg.expiry)?;
     let entry_anchor = entry_anchor_expiry(main.expiries(), cycle, leg.expiry)?;
@@ -1806,7 +1855,7 @@ fn price_underlying_leg(
     if exit_day < entry_day {
         return None;
     }
-    let entry_bar = leg.entry.bar()?;
+    let entry_bar = entry_bar_override.unwrap_or(leg.entry.bar()?);
     let exit_bar = leg.exit.bar()?;
     let raw_entry = series.day(entry_day)?.spot_bar(entry_bar)?[3] as i64;
     let raw_exit = series.day(exit_day)?.spot_bar(exit_bar)?[3] as i64;
@@ -1879,6 +1928,7 @@ fn price_trade_overall(
     cycle: NaiveDate,
     trade_id: u32,
     entry_override: Option<NaiveDate>,
+    entry_bar_override: Option<u16>,
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
     let mut ctxs: Vec<LegCtx> = Vec::with_capacity(strat.legs.len());
@@ -1893,7 +1943,7 @@ fn price_trade_overall(
         if exit_day < entry_day {
             return None;
         }
-        let entry_bar = leg.entry.bar()?;
+        let entry_bar = entry_bar_override.unwrap_or(leg.entry.bar()?);
         let exit_bar = leg.exit.bar()?;
         let snap = store.day(entry_day)?;
         let exp_days = to_days(expiry);
