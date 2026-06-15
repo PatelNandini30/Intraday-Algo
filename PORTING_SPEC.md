@@ -172,11 +172,14 @@ Rounding: P&L 2dp, %/MAE/MFE/liveDD 4dp internal, CAGR 2dp, CAR/MDD 4dp.
 - [x] Next-expiry anchor (entry→current, exit→next)
 - [x] SL/target/trail + underlying basis + SL-with-buffer + breakeven
 - [x] Re-entry modes (ASAP / ASAP_REV / MOMENTUM / MOMENTUM_REV / LAZY) + separate SL vs target budgets
-- [x] Spot adjustment re-entry + cascade (×8); main-index breach. (Midcap earliest-wins: still TODO — needs separate midcap spot-adj config)
+- [x] Spot adjustment re-entry + cascade (×8); NIFTY vs Midcap earliest-wins (when a Midcap leg is present)
 - [x] Overall SL/target (points + premium% + underlying basis) + square-off PARTIAL/COMPLETE
 - [x] Calculations: points-only P&L, %/NAV/DD/liveDD prev-peak, MAE-MFE pairing, expectancy/CAGR/PF/RR exact
 - [x] Tradesheet columns (CE/PE/Spot P&L, Net MAE 1/2) + canonical order + outlier metrics
-- [~] DTE trading-day semantics: matches; expiry derived from data calendar (not Prev|Cur|Next CSV) — equivalent on clean data
-- [~] Fixed entry: one-trade-per-uploaded-date (matches UI). TODO: EOD date-RANGE segment + rollover chain variant
-- [x] Rollover: min-days roll (chained, entry fixed) + R/R2 index labels in Excel/JSON
-- [ ] Remaining niche: fixed/fresh-strike-across-rolls (N/A in 1-trade-per-cycle model), date-RANGE fixed-entry segments (UI uploads discrete dates), Midcap spot-adj earliest-wins (needs separate config), LAZY-leg as distinct nested leg (currently same-leg fresh)
+- [x] DTE trading-day semantics + nearest-expiry (filter+min, list isn't storage-sorted)
+- [x] Fixed entry: discrete dates (one-per-date) AND date-RANGE segments with rollover chain
+- [x] Rollover: min-days roll (chained, entry fixed) + fixed/fresh strike across rolls + R/R2 index labels
+- [x] LAZY re-entry enters a distinct configured leg (opt/side/strike overrides)
+
+ALL feature groups + edge cases ported. The only divergence from algotest is the
+underlying DATA (1-minute bars vs EOD bars), per the user's directive.

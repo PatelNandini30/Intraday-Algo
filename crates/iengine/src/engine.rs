@@ -890,7 +890,6 @@ pub fn run_backtest_aux(
         strat.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default();
     if !segments.is_empty() {
         let days = trading.days();
-        let rollover_on = strat.rollover_min_days.is_some();
         let l0 = &strat.legs[0];
         for (seg_start, seg_end) in segments {
             let lo = seg_start.max(from).max(first_day);
@@ -938,12 +937,8 @@ pub fn run_backtest_aux(
                         result.skipped += 1;
                     }
                 }
-                if !rollover_on {
-                    break; // one trade per segment when rollover is off
-                }
-                // Same-day re-entry on leg[0]'s exit day; clamp at the segment end.
-                let exp0 = rolled_expiry(store, strat, l0, lead).0;
-                let exit_day = match trading.trading_day_before(exp0, l0.exit.days_before_expiry) {
+                // Same-day re-entry chain on leg[0]'s exit day; clamp at segment end.
+                let exit_day = match trading.trading_day_before(lead, l0.exit.days_before_expiry) {
                     Some(d) => d,
                     None => break,
                 };
