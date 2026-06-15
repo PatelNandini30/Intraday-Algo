@@ -418,6 +418,7 @@ mod tests {
             mae_pct: mae,
             mfe_pct: mfe,
             exit_reason: ExitReason::Time,
+            roll_count: 0,
         }
     }
 

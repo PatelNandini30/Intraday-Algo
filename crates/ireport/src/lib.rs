@@ -238,7 +238,12 @@ fn write_trade_sheet(
         let mut c = 0u16;
         ws.write_number_with_format(r, c, row.trade_id as f64, &int())?; c += 1;
         ws.write_number_with_format(r, c, row.leg_id as f64, &int())?; c += 1;
-        ws.write_string_with_format(r, c, symbol, &txt(FormatAlign::Center))?; c += 1;
+        let index_label = match row.roll_count {
+            0 => symbol.to_string(),
+            1 => format!("{symbol}R"),
+            n => format!("{symbol}R{n}"),
+        };
+        ws.write_string_with_format(r, c, &index_label, &txt(FormatAlign::Center))?; c += 1;
         ws.write_string_with_format(r, c, &row.entry_date.to_string(), &txt(FormatAlign::Left))?; c += 1;
         ws.write_string_with_format(r, c, &hhmm(row.entry_minute), &txt(FormatAlign::Center))?; c += 1;
         ws.write_string_with_format(r, c, &row.exit_date.to_string(), &txt(FormatAlign::Left))?; c += 1;

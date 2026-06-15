@@ -210,6 +210,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
     for row in rows {
         legs_by_trade.entry(row.trade_id).or_default().push(json!({
             "leg_id": row.leg_id,
+            "roll_count": row.roll_count,
             "expiry": row.expiry.to_string(),
             "type": match row.opt { idata::OptType::Ce => "CE", idata::OptType::Pe => "PE" },
             "strike": row.strike_x100 as f64 / 100.0,

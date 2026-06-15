@@ -266,7 +266,7 @@ mod tests {
             opt: OptType::Ce, side: PosSide::Sell, strike_x100: 0, qty: 75,
             entry_minute: SS + eb, exit_minute: SS + xb, entry_spot_x100: spot_x100, exit_spot_x100: spot_x100,
             raw_entry_x100: 0, raw_exit_x100: 0, entry_x100: 0, exit_x100: 0,
-            net_pnl_x100: net_x100, mae_pct: mae, mfe_pct: mfe, exit_reason: ExitReason::Time,
+            net_pnl_x100: net_x100, mae_pct: mae, mfe_pct: mfe, exit_reason: ExitReason::Time, roll_count: 0,
         }
     }
 

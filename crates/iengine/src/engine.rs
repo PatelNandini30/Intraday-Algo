@@ -93,6 +93,8 @@ pub struct TradeLegRow {
     pub mae_pct: f64,
     pub mfe_pct: f64,
     pub exit_reason: ExitReason,
+    /// Number of rollovers applied (Index label suffix: R, R2, …). 0 = no roll.
+    pub roll_count: u32,
 }
 
 /// Backtest output.
@@ -653,19 +655,27 @@ fn next_expiry_of_type(
     }
 }
 
-/// Apply rollover: if the traded expiry is within `rollover_min_days` of the
-/// entry day, roll to the next expiry of the same type.
-fn rolled_expiry(store: &DataStore, strat: &Strategy, leg: &Leg, mut expiry: NaiveDate) -> NaiveDate {
+/// Apply rollover: while the traded expiry is within `rollover_min_days` of the
+/// entry day, roll to the next expiry of the same type. Returns the rolled
+/// expiry and the number of rolls (for the R/R2 index label).
+fn rolled_expiry(store: &DataStore, strat: &Strategy, leg: &Leg, mut expiry: NaiveDate) -> (NaiveDate, u32) {
+    let mut rolls = 0u32;
     if let Some(min) = strat.rollover_min_days {
+        // Entry day is FIXED from the original expiry; roll the contract forward
+        // while that entry is within `min` days of the (rolling) expiry.
         if let Some(ed) = store.trading().trading_day_before(expiry, leg.entry.days_before_expiry) {
-            if (expiry - ed).num_days() <= min as i64 {
-                if let Some(next) = next_expiry_of_type(store.expiries(), expiry, leg.expiry) {
-                    expiry = next;
+            while rolls < 12 && (expiry - ed).num_days() <= min as i64 {
+                match next_expiry_of_type(store.expiries(), expiry, leg.expiry) {
+                    Some(next) => {
+                        expiry = next;
+                        rolls += 1;
+                    }
+                    None => break,
                 }
             }
         }
     }
-    expiry
+    (expiry, rolls)
 }
 
 /// Expiry the leg's ENTRY day is anchored to (EOD gae.py:3647-3661): for
@@ -1017,7 +1027,7 @@ fn price_trade(
                             // Breach within this segment from leg[0]'s entry spot at (sd,sb).
                             let l0 = &strat.legs[0];
                             let cap2 = (|| {
-                                let exp0 = rolled_expiry(store, strat, l0, leg_traded_expiry(cal, cycle, l0.expiry)?);
+                                let exp0 = rolled_expiry(store, strat, l0, leg_traded_expiry(cal, cycle, l0.expiry)?).0;
                                 let xd = trading.trading_day_before(exp0, l0.exit.days_before_expiry)?;
                                 let xb = l0.exit.bar()?;
                                 let espot = store.day(sd)?.spot_bar(sb)?[3] as i64;
@@ -1061,13 +1071,13 @@ fn price_legs_segment(
         if leg.segment != Segment::Options {
             return None; // cascade re-entry is options-only
         }
-        let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(cal, cycle, leg.expiry)?);
+        let (expiry, rc) = rolled_expiry(store, strat, leg, leg_traded_expiry(cal, cycle, leg.expiry)?);
         let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
         let exit_bar = leg.exit.bar()?;
         if (exit_day, exit_bar) < (ed, eb) {
             return None;
         }
-        let row = price_one(store, strat, leg, li as u32 + 1, trade_id, expiry, ed, eb, exit_day, exit_bar, None)?;
+        let row = price_one(store, strat, leg, li as u32 + 1, trade_id, expiry, ed, eb, exit_day, exit_bar, None, rc)?;
         rows.push(row);
     }
     Some(rows)
@@ -1107,7 +1117,7 @@ fn price_intraday_leg(
     loop {
         let row = price_one(
             store, strat, leg, leg_id, trade_id, expiry, day, entry_bar, day, exit_bar,
-            if fresh { None } else { forced },
+            if fresh { None } else { forced }, 0,
         )?;
         forced = Some(row.strike_x100);
         let reason = row.exit_reason;
@@ -1233,7 +1243,7 @@ fn price_leg(
     entry_override: Option<NaiveDate>,
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
-    let expiry = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
+    let (expiry, roll_count) = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
     let exit_day = trading.trading_day_before(expiry, leg.exit.days_before_expiry)?;
     let exit_bar = leg.exit.bar()?;
     // Entry anchors to the CURRENT expiry (next-type legs); exit to the traded expiry.
@@ -1264,7 +1274,7 @@ fn price_leg(
         cleg.side = cur_side;
         let row = price_one(
             store, strat, &cleg, leg_id, trade_id, expiry, entry_day, entry_bar, exit_day, exit_bar,
-            if fresh { None } else { forced_strike },
+            if fresh { None } else { forced_strike }, roll_count,
         )?;
         forced_strike = Some(row.strike_x100);
         let reason = row.exit_reason;
@@ -1380,6 +1390,7 @@ fn price_one(
     exit_day: NaiveDate,
     exit_bar: u16,
     forced_strike: Option<i64>,
+    roll_count: u32,
 ) -> Option<TradeLegRow> {
     let entry_snap = store.day(entry_day)?;
     let exp_days = to_days(expiry);
@@ -1440,6 +1451,7 @@ fn price_one(
         mae_pct,
         mfe_pct,
         exit_reason: outcome.reason,
+        roll_count,
     })
 }
 
@@ -1578,6 +1590,7 @@ fn price_underlying_leg(
         mae_pct,
         mfe_pct,
         exit_reason: ExitReason::Time,
+        roll_count: 0,
     })
 }
 
@@ -1796,6 +1809,7 @@ fn price_trade_overall(
             mae_pct,
             mfe_pct,
             exit_reason: reason,
+            roll_count: 0,
         });
     }
     Some(rows)

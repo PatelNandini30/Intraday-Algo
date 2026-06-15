@@ -178,5 +178,5 @@ Rounding: P&L 2dp, %/MAE/MFE/liveDD 4dp internal, CAGR 2dp, CAR/MDD 4dp.
 - [x] Tradesheet columns (CE/PE/Spot P&L, Net MAE 1/2) + canonical order + outlier metrics
 - [~] DTE trading-day semantics: matches; expiry derived from data calendar (not Prev|Cur|Next CSV) — equivalent on clean data
 - [~] Fixed entry: one-trade-per-uploaded-date (matches UI). TODO: EOD date-RANGE segment + rollover chain variant
-- [ ] Rollover: per-trade min-days roll works; TODO multi-cycle same-day CHAIN + fixed/fresh-strike-across-rolls + R/R2 index labels
-- [ ] Midcap spot-adjustment earliest-wins (separate config); LAZY-leg nested distinct leg (currently same-leg fresh)
+- [x] Rollover: min-days roll (chained, entry fixed) + R/R2 index labels in Excel/JSON
+- [ ] Remaining niche: fixed/fresh-strike-across-rolls (N/A in 1-trade-per-cycle model), date-RANGE fixed-entry segments (UI uploads discrete dates), Midcap spot-adj earliest-wins (needs separate config), LAZY-leg as distinct nested leg (currently same-leg fresh)
