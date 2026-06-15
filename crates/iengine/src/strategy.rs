@@ -292,6 +292,11 @@ pub struct EntryFilter {
     /// Dates to block from entry.
     #[serde(default)]
     pub block_dates: Vec<chrono::NaiveDate>,
+    /// Fixed-entry date RANGES (EOD segment model): each [start, end] enters on
+    /// the segment's first trading day and, if rollover is on, chains same-day
+    /// re-entries until the segment end.
+    #[serde(default)]
+    pub segments: Vec<(chrono::NaiveDate, chrono::NaiveDate)>,
 }
 
 impl EntryFilter {

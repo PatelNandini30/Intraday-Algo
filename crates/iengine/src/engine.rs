@@ -884,6 +884,79 @@ pub fn run_backtest_aux(
     // Rollover fixed-strike cache (per leg), persists across the run's trades.
     let mut fixed_strikes: Vec<Option<i64>> = vec![None; strat.legs.len()];
 
+    // Fixed-entry date-RANGE segments (EOD chain): enter on each segment's first
+    // trading day; if rollover is on, chain same-day re-entries until segment end.
+    let segments: Vec<(NaiveDate, NaiveDate)> =
+        strat.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default();
+    if !segments.is_empty() {
+        let days = trading.days();
+        let rollover_on = strat.rollover_min_days.is_some();
+        let l0 = &strat.legs[0];
+        for (seg_start, seg_end) in segments {
+            let lo = seg_start.max(from).max(first_day);
+            let hi = seg_end.min(to).min(last_day);
+            if lo > hi {
+                continue;
+            }
+            let last_in_seg = {
+                let p = days.partition_point(|d| *d <= hi);
+                if p == 0 {
+                    continue;
+                }
+                days[p - 1]
+            };
+            let mut ci = days.partition_point(|d| *d < lo);
+            let mut guard = 0;
+            while ci < days.len() && guard < 5000 {
+                guard += 1;
+                let current_entry = days[ci];
+                if current_entry > last_in_seg {
+                    break;
+                }
+                if let Some(f) = &strat.filter {
+                    if !f.allows(current_entry) {
+                        ci += 1;
+                        continue;
+                    }
+                }
+                let cycle = match cal.all().iter().copied().filter(|e| *e >= current_entry).min() {
+                    Some(c) => c,
+                    None => break,
+                };
+                let lead = match leg_traded_expiry(cal, cycle, l0.expiry) {
+                    Some(e) => e,
+                    None => break,
+                };
+                if lead > last_day {
+                    break;
+                }
+                trade_id += 1;
+                match price_trade(store, strat, aux, cycle, trade_id, Some(current_entry), &mut fixed_strikes) {
+                    Some(mut rows) => result.rows.append(&mut rows),
+                    None => {
+                        trade_id -= 1;
+                        result.skipped += 1;
+                    }
+                }
+                if !rollover_on {
+                    break; // one trade per segment when rollover is off
+                }
+                // Same-day re-entry on leg[0]'s exit day; clamp at the segment end.
+                let exp0 = rolled_expiry(store, strat, l0, lead).0;
+                let exit_day = match trading.trading_day_before(exp0, l0.exit.days_before_expiry) {
+                    Some(d) => d,
+                    None => break,
+                };
+                if exit_day > last_in_seg {
+                    break; // clamped — no further re-entries
+                }
+                let ni = days.partition_point(|d| *d < exit_day);
+                ci = if ni <= ci { ci + 1 } else { ni }; // avoid same-day infinite loop
+            }
+        }
+        return Ok(result);
+    }
+
     if let Some(dates) = fixed_dates {
         for d in dates {
             if d < from || d > to || d < first_day || d > last_day {
@@ -896,7 +969,7 @@ pub fn run_backtest_aux(
                 }
             }
             // Cycle = nearest weekly expiry on/after the entry date.
-            let cycle = match cal.all().iter().copied().find(|e| *e >= d) {
+            let cycle = match cal.all().iter().copied().filter(|e| *e >= d).min() {
                 Some(c) => c,
                 None => continue,
             };
@@ -2057,7 +2130,7 @@ mod tests {
         // Entry day is Wed 2025-01-29; filter allows Mondays only → no trades.
         let (root, store) = build_store("filt", &[(360, Bar { open: 2100, high: 2200, low: 1900, close: 2000, volume: 1 })]);
         let mut s = strat(leg_atm_sell_ce(StopSpec::default()));
-        s.filter = Some(crate::strategy::EntryFilter { weekdays: vec![1], allow_dates: vec![], block_dates: vec![] });
+        s.filter = Some(crate::strategy::EntryFilter { weekdays: vec![1], allow_dates: vec![], block_dates: vec![], segments: vec![] });
         let res = run_backtest(&store, &s, d(2025, 1, 1), d(2025, 1, 31)).unwrap();
         assert_eq!(res.rows.len(), 0);
         let _ = std::fs::remove_dir_all(&root);
