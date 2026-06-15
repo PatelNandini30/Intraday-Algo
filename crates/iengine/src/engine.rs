@@ -323,11 +323,26 @@ fn pick_closest_premium(chain: &[(i64, i64)], target_x100: i64, opt: OptType) ->
         .map(|x| x.0)
 }
 
-/// A premium amount (`*100`) for a basis and a pct/points spec.
+/// A premium amount (`*100`) for a basis and a pct/points spec. Underlying
+/// bases are handled on the spot path in `scan_exit`, not here (return 0).
 fn amount_x100(basis_x100: i64, basis: StopBasis, value: f64) -> i64 {
     match basis {
         StopBasis::Pct => (basis_x100 as f64 * value / 100.0).round() as i64,
         StopBasis::Points => (value * 100.0).round() as i64,
+        StopBasis::UnderlyingPts | StopBasis::UnderlyingPct => 0,
+    }
+}
+
+/// Whether a RISE in the underlying is adverse (a loss) for this leg.
+fn adverse_on_rise(opt: OptType, side: PosSide) -> bool {
+    matches!((opt, side), (OptType::Ce, PosSide::Sell) | (OptType::Pe, PosSide::Buy))
+}
+
+/// Underlying threshold in spot points (`*100`) for an underlying-basis level.
+fn underlying_thr_x100(entry_spot_x100: i64, basis: StopBasis, value: f64) -> i64 {
+    match basis {
+        StopBasis::UnderlyingPct => (entry_spot_x100 as f64 * value / 100.0).round() as i64,
+        _ => (value * 100.0).round() as i64, // UnderlyingPts
     }
 }
 
@@ -368,6 +383,7 @@ fn scan_exit(
     opt: OptType,
     side: PosSide,
     basis_x100: i64,
+    entry_spot_x100: i64,
     entry_day: NaiveDate,
     entry_bar: u16,
     exit_day: NaiveDate,
@@ -375,11 +391,26 @@ fn scan_exit(
     stop: &StopSpec,
     scheduled_close: Option<i64>,
 ) -> Option<ExitOutcome> {
-    let sl = stop.sl.map(|l| sl_price(basis_x100, side, l));
-    let tgt = stop.target.map(|l| target_price(basis_x100, side, l));
-    let mut best: Option<i64> = None; // most-favorable extreme seen (for trail)
-    let mut mh = i64::MIN; // max high over holding window
-    let mut ml = i64::MAX; // min low over holding window
+    // Premium SL/target levels (only for premium bases; underlying handled below).
+    let sl_premium = stop.sl.filter(|l| !l.basis.is_underlying()).map(|l| sl_price(basis_x100, side, l));
+    let tgt_premium = stop.target.filter(|l| !l.basis.is_underlying()).map(|l| target_price(basis_x100, side, l));
+    // Underlying SL/target: (threshold_x100, rise_is_adverse-for-this-check).
+    let adv_rise = adverse_on_rise(opt, side);
+    let sl_ul = stop.sl.filter(|l| l.basis.is_underlying())
+        .map(|l| underlying_thr_x100(entry_spot_x100, l.basis, l.value));
+    let tgt_ul = stop.target.filter(|l| l.basis.is_underlying())
+        .map(|l| underlying_thr_x100(entry_spot_x100, l.basis, l.value));
+    // SL-with-buffer level (premium basis).
+    let slb = stop.sl_buffer.filter(|b| !b.basis.is_underlying())
+        .map(|b| (sl_price(basis_x100, side, StopLevel { basis: b.basis, value: b.value }), b.buffer_pct));
+    // Breakeven trigger amount (premium basis) + armed flag.
+    let be_trigger = stop.breakeven.filter(|b| !b.basis.is_underlying())
+        .map(|b| amount_x100(basis_x100, b.basis, b.trigger));
+    let mut be_armed = false;
+
+    let mut best: Option<i64> = None; // most-favorable premium extreme (trail + breakeven)
+    let mut mh = i64::MIN;
+    let mut ml = i64::MAX;
 
     let days = store.trading().days();
     let i0 = days.binary_search(&entry_day).ok()?;
@@ -397,24 +428,51 @@ fn scan_exit(
                 Some(c) => c,
                 None => continue,
             };
-            let (hi, lo) = (c.high as i64, c.low as i64);
+            let (op, hi, lo, cl) = (c.open as i64, c.high as i64, c.low as i64, c.close as i64);
             mh = mh.max(hi);
             ml = ml.min(lo);
+            update_best(&mut best, side, hi, lo);
 
-            // 1) Stop-loss (loss side has priority).
-            if let Some(slp) = sl {
-                let hit = match side {
-                    PosSide::Sell => hi >= slp,
-                    PosSide::Buy => lo <= slp,
+            // Breakeven arming (premium favorable move past the trigger).
+            if let (Some(tr), Some(b)) = (be_trigger, best) {
+                let favorable = match side {
+                    PosSide::Sell => basis_x100 - b,
+                    PosSide::Buy => b - basis_x100,
                 };
-                if hit {
-                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: slp, reason: ExitReason::StopLoss, max_high: mh, min_low: ml });
+                if favorable >= tr {
+                    be_armed = true;
+                }
+            }
+
+            // 1) Stop-loss (priority). Buffer > underlying > plain/breakeven.
+            if let Some((slp, bpct)) = slb {
+                if let Some(o) = sl_buffer_exit(side, op, hi, lo, slp, bpct) {
+                    return Some(ExitOutcome { day: *day, bar, raw_px_x100: o, reason: ExitReason::StopLoss, max_high: mh, min_low: ml });
+                }
+            } else if let Some(thr) = sl_ul {
+                if let Some(sp) = snap.spot_bar(bar) {
+                    let (shi, slo) = (sp[1] as i64, sp[2] as i64);
+                    let hit = if adv_rise { shi - entry_spot_x100 >= thr } else { entry_spot_x100 - slo >= thr };
+                    if hit {
+                        return Some(ExitOutcome { day: *day, bar, raw_px_x100: cl, reason: ExitReason::StopLoss, max_high: mh, min_low: ml });
+                    }
+                }
+            } else {
+                // Plain premium SL; breakeven (once armed) tightens the level to entry.
+                let level = if be_armed { Some(basis_x100) } else { sl_premium };
+                if let Some(slp) = level {
+                    let hit = match side {
+                        PosSide::Sell => hi >= slp,
+                        PosSide::Buy => lo <= slp,
+                    };
+                    if hit {
+                        return Some(ExitOutcome { day: *day, bar, raw_px_x100: slp, reason: ExitReason::StopLoss, max_high: mh, min_low: ml });
+                    }
                 }
             }
 
             // 2) Trailing stop.
             if let Some(tr) = stop.trail {
-                update_best(&mut best, side, hi, lo);
                 if let Some(level) = trail_stop_level(basis_x100, side, best, tr) {
                     let hit = match side {
                         PosSide::Sell => hi >= level,
@@ -426,14 +484,23 @@ fn scan_exit(
                 }
             }
 
-            // 3) Target.
-            if let Some(tp) = tgt {
+            // 3) Target (premium or underlying).
+            if let Some(tp) = tgt_premium {
                 let hit = match side {
                     PosSide::Sell => lo <= tp,
                     PosSide::Buy => hi >= tp,
                 };
                 if hit {
                     return Some(ExitOutcome { day: *day, bar, raw_px_x100: tp, reason: ExitReason::Target, max_high: mh, min_low: ml });
+                }
+            } else if let Some(thr) = tgt_ul {
+                if let Some(sp) = snap.spot_bar(bar) {
+                    let (shi, slo) = (sp[1] as i64, sp[2] as i64);
+                    // Favorable = opposite of adverse direction.
+                    let hit = if adv_rise { entry_spot_x100 - slo >= thr } else { shi - entry_spot_x100 >= thr };
+                    if hit {
+                        return Some(ExitOutcome { day: *day, bar, raw_px_x100: cl, reason: ExitReason::Target, max_high: mh, min_low: ml });
+                    }
                 }
             }
         }
@@ -447,6 +514,34 @@ fn scan_exit(
         max_high: if mh == i64::MIN { c } else { mh },
         min_low: if ml == i64::MAX { c } else { ml },
     })
+}
+
+/// SL-with-buffer fill (EOD gae.py:2353-2392), adapted to a 1-minute bar. On a
+/// gap (bar opens past the SL) the fill is `open*(1±buffer_pct/100)` clamped to
+/// the bar's high/low; on an intraday cross the fill is the SL level. `None` = no hit.
+fn sl_buffer_exit(side: PosSide, open: i64, high: i64, low: i64, sl_price: i64, buffer_pct: f64) -> Option<i64> {
+    match side {
+        PosSide::Sell => {
+            if open > sl_price {
+                let buffered = (open as f64 * (1.0 + buffer_pct / 100.0)).round() as i64;
+                Some(buffered.min(high))
+            } else if high >= sl_price {
+                Some(sl_price)
+            } else {
+                None
+            }
+        }
+        PosSide::Buy => {
+            if open < sl_price {
+                let buffered = (open as f64 * (1.0 - buffer_pct / 100.0)).round() as i64;
+                Some(buffered.max(low))
+            } else if low <= sl_price {
+                Some(sl_price)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn update_best(best: &mut Option<i64>, side: PosSide, hi: i64, lo: i64) {
@@ -565,8 +660,8 @@ fn compute_spot_cap(
     adj: &SpotAdjust,
 ) -> Option<(NaiveDate, u16)> {
     let amt = match adj.basis {
-        StopBasis::Pct => entry_spot_x100 as f64 * adj.value / 100.0,
-        StopBasis::Points => adj.value * 100.0,
+        StopBasis::Pct | StopBasis::UnderlyingPct => entry_spot_x100 as f64 * adj.value / 100.0,
+        StopBasis::Points | StopBasis::UnderlyingPts => adj.value * 100.0,
     };
     let rise = entry_spot_x100 as f64 + amt;
     let fall = entry_spot_x100 as f64 - amt;
@@ -1047,8 +1142,8 @@ fn price_one(
         .map(|b| b.close as i64);
 
     let outcome = scan_exit(
-        store, exp_days, strike, leg.opt_type, leg.side, entry_px, entry_day, entry_bar, exit_day,
-        exit_bar, &leg.stop, scheduled_close,
+        store, exp_days, strike, leg.opt_type, leg.side, entry_px, entry_spot, entry_day, entry_bar,
+        exit_day, exit_bar, &leg.stop, scheduled_close,
     )?;
 
     let exit_px = apply_slippage(outcome.raw_px_x100, leg.side, false, strat.slippage_pct);
@@ -1307,13 +1402,21 @@ fn price_trade_overall(
         return None;
     }
 
-    let total_prem: f64 = ctxs.iter().map(|c| c.entry_px as f64 / 100.0 * c.qty as f64).sum();
-    let amount = |lvl: crate::strategy::OverallLevel| match lvl.basis {
-        OverallBasis::Amount => lvl.value,
-        OverallBasis::PremiumPct => lvl.value / 100.0 * total_prem,
+    // All POINTS, no rupees: total premium deployed (Σ entry premium points).
+    let total_prem: f64 = ctxs.iter().map(|c| c.entry_px as f64 / 100.0).sum();
+    let entry_spot0 = ctxs[0].entry_spot;
+    // Returns (is_underlying, threshold). MTM thresholds are in points; underlying
+    // thresholds are spot points (×100).
+    let level_thr = |lvl: crate::strategy::OverallLevel| -> (bool, f64) {
+        match lvl.basis {
+            OverallBasis::Amount | OverallBasis::Points => (false, lvl.value),
+            OverallBasis::PremiumPct => (false, lvl.value / 100.0 * total_prem),
+            OverallBasis::UnderlyingPts => (true, lvl.value * 100.0),
+            OverallBasis::UnderlyingPct => (true, entry_spot0 as f64 * lvl.value / 100.0),
+        }
     };
-    let sl_amt = ov.sl.map(amount);
-    let tgt_amt = ov.target.map(amount);
+    let sl_lvl = ov.sl.map(level_thr);
+    let tgt_lvl = ov.target.map(level_thr);
 
     let mut last_close: Vec<i64> = ctxs.iter().map(|c| c.raw_entry).collect();
     let mut mh: Vec<i64> = vec![i64::MIN; ctxs.len()];
@@ -1341,6 +1444,7 @@ fn price_trade_overall(
                     ml[k] = ml[k].min(b.low as i64);
                 }
             }
+            // Combined MTM in POINTS (Σ leg points, no quantity multiplication).
             let combined: f64 = ctxs
                 .iter()
                 .enumerate()
@@ -1349,19 +1453,32 @@ fn price_trade_overall(
                         PosSide::Sell => c.entry_px - last_close[k],
                         PosSide::Buy => last_close[k] - c.entry_px,
                     };
-                    (pnl as f64 / 100.0) * c.qty as f64
+                    pnl as f64 / 100.0
                 })
                 .sum();
-            if let Some(s) = sl_amt {
-                if combined <= -s {
+            // Underlying spot move (×100) from entry, for underlying-basis overall.
+            let spot_move = snap.spot_bar(bar).map(|s| (s[3] as i64 - entry_spot0) as f64);
+
+            if let Some((is_ul, thr)) = sl_lvl {
+                let hit = if is_ul {
+                    spot_move.map(|m| m.abs() >= thr).unwrap_or(false)
+                } else {
+                    combined <= -thr
+                };
+                if hit {
                     reason = ExitReason::OverallSl;
                     exit_day = *day;
                     exit_bar = bar;
                     break 'scan;
                 }
             }
-            if let Some(t) = tgt_amt {
-                if combined >= t {
+            if let Some((is_ul, thr)) = tgt_lvl {
+                let hit = if is_ul {
+                    spot_move.map(|m| m.abs() >= thr).unwrap_or(false)
+                } else {
+                    combined >= thr
+                };
+                if hit {
                     reason = ExitReason::OverallTarget;
                     exit_day = *day;
                     exit_bar = bar;
@@ -1458,6 +1575,8 @@ mod tests {
             re_entry: None,
             ul_hypothetical: false,
             ul_cost: 0.0,
+            strike_gap: 0.0,
+            strike_buffer: None,
         }
     }
 
@@ -1494,7 +1613,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None, square_off: Default::default() }
     }
 
     #[test]
@@ -1512,7 +1631,7 @@ mod tests {
     #[test]
     fn stop_loss_hits_intraday() {
         // SELL CE @100, SL 50% → SL price 150. A mid-session bar spikes high to 160.
-        let stop = StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None };
+        let stop = StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None, sl_buffer: None, breakeven: None };
         let (root, store) = build_store(
             "sl",
             &[
@@ -1531,7 +1650,7 @@ mod tests {
     #[test]
     fn target_hits_intraday() {
         // SELL CE @100, target 40% → target price 60. A bar dips low to 55.
-        let stop = StopSpec { sl: None, target: Some(StopLevel { basis: StopBasis::Pct, value: 40.0 }), trail: None };
+        let stop = StopSpec { sl: None, target: Some(StopLevel { basis: StopBasis::Pct, value: 40.0 }), trail: None, sl_buffer: None, breakeven: None };
         let (root, store) = build_store(
             "tgt",
             &[
@@ -1556,6 +1675,8 @@ mod tests {
             sl: None,
             target: None,
             trail: Some(TrailSpec { basis: StopBasis::Points, trigger: 30.0, trail: 10.0 }),
+            sl_buffer: None,
+            breakeven: None,
         };
         let (root, store) = build_store(
             "trail",
@@ -1599,9 +1720,10 @@ mod tests {
             strike: StrikeMode::Atm,
             entry: TimingSpec { days_before_expiry: 0, minute_of_day: 9 * 60 + 16 }, // bar 1
             exit: TimingSpec { days_before_expiry: 0, minute_of_day: 15 * 60 + 15 }, // bar 360
-            stop: StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None },
-            re_entry: Some(ReEntry { max: 1, fresh: true }),
+            stop: StopSpec { sl: Some(StopLevel { basis: StopBasis::Pct, value: 50.0 }), target: None, trail: None, sl_buffer: None, breakeven: None },
+            re_entry: Some(ReEntry { max: 1, fresh: true, sl_count: None, sl_mode: None, target_count: None, target_mode: None }),
             ul_hypothetical: false, ul_cost: 0.0,
+            strike_gap: 0.0, strike_buffer: None,
         };
         let res = run_backtest(&store, &strat(leg), d(2025, 1, 1), d(2025, 1, 31)).unwrap();
         assert_eq!(res.rows.len(), 2); // original + 1 re-entry

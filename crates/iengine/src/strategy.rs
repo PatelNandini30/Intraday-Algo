@@ -41,6 +41,8 @@ pub enum StrikeMode {
     StraddleWidth { mult: f64, dir: i8 },
     /// Strike whose premium is closest to `pct%` of the ATM straddle premium.
     AtmStraddlePremPct(f64),
+    /// Strike with the minimum |CE − PE| premium difference (synthetic future).
+    SyntheticFuture,
 }
 
 /// Entry/exit timing: days-before-expiry + a clock minute-of-day.
@@ -62,8 +64,19 @@ impl TimingSpec {
 pub enum StopBasis {
     /// Percent of entry premium (e.g. `50` = 50%).
     Pct,
-    /// Absolute premium points (rupees).
+    /// Absolute premium points.
     Points,
+    /// Underlying (spot) movement in absolute points.
+    UnderlyingPts,
+    /// Underlying (spot) movement in percent.
+    UnderlyingPct,
+}
+
+impl StopBasis {
+    /// Whether this basis triggers off the underlying spot (not the premium).
+    pub fn is_underlying(self) -> bool {
+        matches!(self, StopBasis::UnderlyingPts | StopBasis::UnderlyingPct)
+    }
 }
 
 /// A stop-loss or target level.
@@ -81,6 +94,25 @@ pub struct TrailSpec {
     pub trail: f64,
 }
 
+/// Stop-loss with buffer (EOD gae.py:2353-2392): the SL level is set as usual,
+/// but on a gap the fill is `day_open*(1±buffer_pct/100)` clamped to the bar's
+/// high/low, and on an intraday cross the fill is the SL level itself.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SlBuffer {
+    pub basis: StopBasis,
+    pub value: f64,
+    /// Buffer percent applied to the gap-open price.
+    pub buffer_pct: f64,
+}
+
+/// Breakeven stop: once the leg is favorable by `trigger` (basis), move the SL
+/// to the entry price (lock breakeven).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BreakevenSpec {
+    pub basis: StopBasis,
+    pub trigger: f64,
+}
+
 /// Per-leg exit rules. All optional; when none are set the leg exits only at the
 /// scheduled time.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -88,16 +120,73 @@ pub struct StopSpec {
     pub sl: Option<StopLevel>,
     pub target: Option<StopLevel>,
     pub trail: Option<TrailSpec>,
+    #[serde(default)]
+    pub sl_buffer: Option<SlBuffer>,
+    #[serde(default)]
+    pub breakeven: Option<BreakevenSpec>,
 }
 
-/// Re-entry after a stop/target exit: re-enter the same leg up to `max` times,
-/// before the scheduled exit. `fresh` re-resolves the strike at re-entry;
-/// otherwise the original strike is reused.
+/// Re-entry mode (EOD): ASAP re-enters at the next bar; REV re-enters on the
+/// reversed side; MOMENTUM waits until price re-crosses the trigger level; LAZY
+/// re-enters fresh on the next bar (lazy-leg nesting approximated as same leg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReMode {
+    Asap,
+    AsapRev,
+    Momentum,
+    MomentumRev,
+    Lazy,
+}
+impl Default for ReMode {
+    fn default() -> Self {
+        ReMode::Asap
+    }
+}
+impl ReMode {
+    pub fn is_reverse(self) -> bool {
+        matches!(self, ReMode::AsapRev | ReMode::MomentumRev)
+    }
+    pub fn is_momentum(self) -> bool {
+        matches!(self, ReMode::Momentum | ReMode::MomentumRev)
+    }
+}
+
+/// Re-entry after a stop/target exit. Legacy `max`/`fresh` re-enter ASAP-fresh
+/// on either exit; the explicit `sl_*` / `target_*` fields (EOD) give separate
+/// budgets and modes for SL vs target exits.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ReEntry {
+    #[serde(default)]
     pub max: u32,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default)]
+    pub sl_count: Option<u32>,
+    #[serde(default)]
+    pub sl_mode: Option<ReMode>,
+    #[serde(default)]
+    pub target_count: Option<u32>,
+    #[serde(default)]
+    pub target_mode: Option<ReMode>,
+}
+
+impl ReEntry {
+    /// Re-entry budget + mode for a stop-loss exit.
+    pub fn on_sl(&self) -> Option<(u32, ReMode)> {
+        let c = self.sl_count.unwrap_or(self.max);
+        if c == 0 {
+            return None;
+        }
+        Some((c, self.sl_mode.unwrap_or(ReMode::Asap)))
+    }
+    /// Re-entry budget + mode for a target exit.
+    pub fn on_target(&self) -> Option<(u32, ReMode)> {
+        let c = self.target_count.unwrap_or(self.max);
+        if c == 0 {
+            return None;
+        }
+        Some((c, self.target_mode.unwrap_or(ReMode::Asap)))
+    }
 }
 
 /// Leg instrument segment.
@@ -138,15 +227,36 @@ pub struct Leg {
     pub ul_hypothetical: bool,
     #[serde(default)]
     pub ul_cost: f64,
+    /// Override the strike step (points) for ATM/ITM/OTM ladders. 0 = derive
+    /// from the grid (EOD uses a fixed per-symbol interval).
+    #[serde(default)]
+    pub strike_gap: f64,
+    /// Optional strike buffer (EOD gae.py:956-1009): shift the resolved strike
+    /// by `pct%`, CE rounded UP (ceil), PE rounded DOWN (floor) to the grid.
+    #[serde(default)]
+    pub strike_buffer: Option<StrikeBuffer>,
+}
+
+/// Strike buffer: after the base strike is resolved, shift by `pct` percent and
+/// snap (CE ceil up, PE floor down) to the strike grid.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StrikeBuffer {
+    pub pct: f64,
 }
 
 /// Basis for an overall (portfolio) stop level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverallBasis {
-    /// Absolute rupees of combined MTM.
+    /// Absolute combined MTM in points (Σ leg points; no rupees).
     Amount,
-    /// Percent of total entry premium deployed (Σ entry_px × qty).
+    /// Percent of total entry premium deployed (Σ entry_px).
     PremiumPct,
+    /// Combined MTM in points (alias of Amount; EOD "points" basis × total qty).
+    Points,
+    /// Underlying (spot) move in absolute points from entry.
+    UnderlyingPts,
+    /// Underlying (spot) move in percent from entry.
+    UnderlyingPct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -205,6 +315,10 @@ pub struct SpotAdjust {
     pub dir: SpotDir,
     pub basis: StopBasis,
     pub value: f64,
+    /// If set, on a breach the whole trade exits and re-enters fresh the same
+    /// day, keeping the original scheduled exit (cascades up to 8 levels).
+    #[serde(default)]
+    pub reentry: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +326,20 @@ pub enum SpotDir {
     Rise,
     Fall,
     Both,
+}
+
+/// Square-off mode when a per-leg SL/target fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SquareOff {
+    /// Each leg exits independently; others continue (EOD default).
+    Partial,
+    /// First trigger exits ALL legs the same day (non-trigger legs COMPLETE_*).
+    Complete,
+}
+impl Default for SquareOff {
+    fn default() -> Self {
+        SquareOff::Partial
+    }
 }
 
 /// A full strategy.
@@ -222,6 +350,9 @@ pub struct Strategy {
     /// Per-side slippage percent (0..100).
     pub slippage_pct: f64,
     pub legs: Vec<Leg>,
+    /// Square-off mode for per-leg SL/target (partial = independent legs).
+    #[serde(default)]
+    pub square_off: SquareOff,
     /// Optional portfolio SL/target (combined MTM across all legs).
     #[serde(default)]
     pub overall: Option<OverallStop>,

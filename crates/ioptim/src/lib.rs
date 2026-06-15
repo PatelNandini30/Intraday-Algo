@@ -260,11 +260,14 @@ mod tests {
                 re_entry: None,
                 ul_hypothetical: false,
                 ul_cost: 0.0,
+                strike_gap: 0.0,
+                strike_buffer: None,
             }],
             overall: None,
             filter: None,
             spot_adjust: None,
             rollover_min_days: None,
+            square_off: Default::default(),
         }
     }
 

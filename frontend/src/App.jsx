@@ -195,6 +195,17 @@ export default function App() {
   }, [light]);
 
   const u = (p) => setS((x) => ({ ...x, ...p }));
+  // AlgoTest-style DTE range cap: weekly legs allow 0..5, monthly-only allows 0..27.
+  // Most restrictive wins since entry/exit DTE are shared across all legs.
+  const dteMax = s.legs.some((l) => l.expiry === "Weekly" || l.expiry === "NextWeekly") ? 5 : 27;
+  const clampDte = (v) => (v === "" ? "" : Math.max(0, Math.min(dteMax, Math.floor(+v) || 0)));
+  // When expiry mix tightens the cap (monthly -> weekly), pull existing DTE values into range.
+  useEffect(() => {
+    setS((x) => {
+      const e2 = clampDte(x.entryDte), x2 = clampDte(x.exitDte);
+      return e2 === x.entryDte && x2 === x.exitDte ? x : { ...x, entryDte: e2, exitDte: x2 };
+    });
+  }, [dteMax]);
   const setLeg = (i, p) => setS((x) => ({ ...x, legs: x.legs.map((l, j) => (j === i ? { ...l, ...p } : l)) }));
   const addLeg = () => setS((x) => ({ ...x, legs: [...x.legs, newLeg()] }));
   const rmLeg = (i) => setS((x) => ({ ...x, legs: x.legs.filter((_, j) => j !== i) }));
@@ -303,9 +314,9 @@ export default function App() {
               <div className="fld"><span className="field-label">To</span><input value={s.toDate} onChange={(e) => u({ toDate: e.target.value })} style={{ width: 110 }} /></div>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
-              <div className="fld"><span className="field-label">Entry: days before expiry</span><input type="number" value={s.entryDte} onChange={(e) => u({ entryDte: e.target.value })} /></div>
+              <div className="fld"><span className="field-label">Entry: days before expiry</span><input type="number" min="0" max={dteMax} value={s.entryDte} onChange={(e) => u({ entryDte: clampDte(e.target.value) })} title={`0–${dteMax} (${dteMax === 5 ? "weekly" : "monthly"})`} /></div>
               <div className="fld"><span className="field-label"><Clock size={11} /> Entry Time (entry day)</span><input type="time" value={s.entryTime} onChange={(e) => u({ entryTime: e.target.value })} /></div>
-              <div className="fld"><span className="field-label">Exit: days before expiry</span><input type="number" value={s.exitDte} onChange={(e) => u({ exitDte: e.target.value })} /></div>
+              <div className="fld"><span className="field-label">Exit: days before expiry</span><input type="number" min="0" max={dteMax} value={s.exitDte} onChange={(e) => u({ exitDte: clampDte(e.target.value) })} title={`0–${dteMax} (${dteMax === 5 ? "weekly" : "monthly"})`} /></div>
               <div className="fld"><span className="field-label"><Clock size={11} /> Square-off Time (exit day)</span><input type="time" value={s.exitTime} onChange={(e) => u({ exitTime: e.target.value })} /></div>
             </div>
             <div className="row" style={{ marginTop: 12 }}>

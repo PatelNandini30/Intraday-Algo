@@ -445,10 +445,12 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
                 strike: strike_mode(opt, l.strike_selection.value),
                 entry: TimingSpec { days_before_expiry: 0, minute_of_day: emin },
                 exit: TimingSpec { days_before_expiry: 0, minute_of_day: xmin },
-                stop: StopSpec { sl: l.sl.as_ref().map(level), target: l.target.as_ref().map(level), trail: None },
+                stop: StopSpec { sl: l.sl.as_ref().map(level), target: l.target.as_ref().map(level), trail: None, sl_buffer: None, breakeven: None },
                 re_entry: None,
                 ul_hypothetical: false,
                 ul_cost: 0.0,
+                strike_gap: 0.0,
+                strike_buffer: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -460,6 +462,7 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
         filter: None,
         spot_adjust: None,
         rollover_min_days: None,
+        square_off: Default::default(),
         legs,
     })
 }
