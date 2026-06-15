@@ -175,7 +175,7 @@ pub fn run(store: &DataStore, spec: &OptimSpec, aux: &AuxStores) -> Vec<ComboRes
 /// Master-summary CSV (one row per combo, ranked).
 pub fn master_summary_csv(results: &[ComboResult]) -> String {
     let mut out = String::from(
-        "combo,trades,total_pnl_rupees,total_pnl_pct,win_pct,max_dd_pct,cagr,car_mdd,live_dd_max\n",
+        "combo,trades,total_pnl_pts,total_pnl_pct,win_pct,max_dd_pct,cagr,car_mdd,live_dd_max\n",
     );
     for r in results {
         let s = &r.summary;
@@ -183,7 +183,7 @@ pub fn master_summary_csv(results: &[ComboResult]) -> String {
             "{},{},{:.2},{:.4},{:.2},{:.4},{:.4},{:.4},{:.4}\n",
             r.label,
             s.num_trades,
-            s.total_pnl_rupees,
+            s.total_pnl,
             s.total_pnl_pct,
             s.win_pct,
             s.max_dd_pct,

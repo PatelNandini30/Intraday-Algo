@@ -18,7 +18,8 @@ pub struct TradeAnalytics {
     pub exit_date: NaiveDate,
     pub entry_minute: u16,
     pub exit_minute: u16,
-    pub net_pnl_rupees: f64,
+    /// Net P&L in POINTS (Σ leg points, no quantity multiplication — EOD convention).
+    pub net_pnl: f64,
     pub pnl_pct: f64,
     pub ce_pnl_pct: f64,
     pub pe_pnl_pct: f64,
@@ -35,7 +36,8 @@ pub struct TradeAnalytics {
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
     pub num_trades: usize,
-    pub total_pnl_rupees: f64,
+    /// Total Net P&L in POINTS (Σ trade points — EOD convention, never rupees).
+    pub total_pnl: f64,
     pub total_pnl_pct: f64,
     pub win_pct: f64,
     pub loss_pct: f64,
@@ -175,7 +177,6 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
         let legs = &by_trade[&tid];
         let entry_spot = legs[0].entry_spot_x100 as f64; // hundredths
         let mut net_points_x100 = 0i64;
-        let mut net_rupees = 0.0f64;
         let mut ce_pp = 0.0f64;
         let mut pe_pp = 0.0f64;
         // Net-MAE pairing accumulators.
@@ -183,7 +184,6 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
 
         for l in legs {
             net_points_x100 += l.net_pnl_x100;
-            net_rupees += (l.net_pnl_x100 as f64 / 100.0) * l.qty as f64;
             let leg_pct = if entry_spot != 0.0 {
                 l.net_pnl_x100 as f64 / entry_spot * 100.0
             } else {
@@ -230,7 +230,7 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
             exit_date: legs.iter().map(|l| l.exit_date).max().unwrap(),
             entry_minute: legs[0].entry_minute,
             exit_minute: legs.iter().map(|l| l.exit_minute).max().unwrap(),
-            net_pnl_rupees: net_rupees,
+            net_pnl: net_points_x100 as f64 / 100.0,
             pnl_pct,
             ce_pnl_pct: ce_pp,
             pe_pnl_pct: pe_pp,
@@ -256,7 +256,7 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
     if n == 0 {
         return Summary::default();
     }
-    let total_pnl_rupees: f64 = trades.iter().map(|t| t.net_pnl_rupees).sum();
+    let total_pnl: f64 = trades.iter().map(|t| t.net_pnl).sum();
     let total_pnl_pct: f64 = trades.iter().map(|t| t.pnl_pct).sum();
     let wins: Vec<f64> = trades.iter().map(|t| t.pnl_pct).filter(|p| *p > 0.0).collect();
     let losses: Vec<f64> = trades.iter().map(|t| t.pnl_pct).filter(|p| *p < 0.0).collect();
@@ -293,7 +293,7 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
 
     Summary {
         num_trades: n,
-        total_pnl_rupees,
+        total_pnl,
         total_pnl_pct,
         win_pct,
         loss_pct,

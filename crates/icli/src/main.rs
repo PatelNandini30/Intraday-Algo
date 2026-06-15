@@ -236,7 +236,7 @@ fn main() -> anyhow::Result<()> {
                 "backtest {} {}..{}: {} legs, {} trades, {} skipped",
                 strat.symbol, from, to, res.rows.len(), s.num_trades, res.skipped
             );
-            println!("total P&L: ₹{:.2}  ({:+.2}% NAV)", s.total_pnl_rupees, s.total_pnl_pct);
+            println!("total P&L: {:.2} pts  ({:+.2}% NAV)", s.total_pnl, s.total_pnl_pct);
             println!(
                 "win {:.1}%  avg win {:+.2}%  avg loss {:.2}%  maxDD {:.2}%  liveDD {:.2}%  CAGR {:.2}%  CAR/MDD {:.2}",
                 s.win_pct, s.avg_win_pct, s.avg_loss_pct, s.max_dd_pct, s.live_dd_max, s.cagr, s.car_mdd

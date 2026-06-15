@@ -180,8 +180,8 @@ fn write_trade_sheet(
         ncols,
         &format!("{symbol}  ·  Trade Sheet"),
         &format!(
-            "{} trades   |   Net P&L  {:.2}%  (₹{:.0})   |   Win {:.1}%   |   Max DD {:.2}%",
-            s.num_trades, s.total_pnl_pct, s.total_pnl_rupees, s.win_pct, s.max_dd_pct
+            "{} trades   |   Net P&L  {:.2}%  ({:.2} pts)   |   Win {:.1}%   |   Max DD {:.2}%",
+            s.num_trades, s.total_pnl_pct, s.total_pnl, s.win_pct, s.max_dd_pct
         ),
     )?;
 
@@ -256,7 +256,7 @@ fn write_trade_sheet(
         // Trade-level fields on the first leg only; blanks (styled) elsewhere.
         if first_leg {
             if let Some(t) = agg.get(&row.trade_id) {
-                ws.write_number_with_format(r, c, t.net_pnl_rupees, &f_cell(band, top, Some(sign_color(t.net_pnl_rupees)), MONEY, FormatAlign::Right))?; c += 1;
+                ws.write_number_with_format(r, c, t.net_pnl, &f_cell(band, top, Some(sign_color(t.net_pnl)), PCT, FormatAlign::Right))?; c += 1;
                 ws.write_number_with_format(r, c, t.pnl_pct, &f_cell(band, top, Some(sign_color(t.pnl_pct)), PCT, FormatAlign::Right))?; c += 1;
                 ws.write_number_with_format(r, c, t.cumulative, &money())?; c += 1;
                 ws.write_number_with_format(r, c, t.peak, &money())?; c += 1;
@@ -332,7 +332,7 @@ fn write_summary_sheet(wb: &mut Workbook, symbol: &str, analysis: &Analysis) -> 
 
     type Row = (&'static str, f64, Option<Color>, &'static str);
     let left: &[Row] = &[
-        ("Total P&L (₹)", s.total_pnl_rupees, Some(sign_color(s.total_pnl_rupees)), "#,##0.00"),
+        ("Total P&L (pts)", s.total_pnl, Some(sign_color(s.total_pnl)), "0.00"),
         ("Total P&L (% NAV)", s.total_pnl_pct, Some(sign_color(s.total_pnl_pct)), "0.00"),
         ("CAGR (%)", s.cagr, Some(sign_color(s.cagr)), "0.00"),
         ("Expectancy (%)", s.expectancy, Some(sign_color(s.expectancy)), "0.00"),

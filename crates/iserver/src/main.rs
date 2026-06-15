@@ -234,7 +234,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
                 "entry_time": hhmm(t.entry_minute),
                 "exit_time": hhmm(t.exit_minute),
                 "pnl_pct": t.pnl_pct,
-                "net_pnl_rupees": t.net_pnl_rupees,
+                "net_pnl": t.net_pnl,
                 "cumulative": t.cumulative,
                 "peak": t.peak,
                 "dd_pct": t.dd_pct,
@@ -247,7 +247,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
     json!({
         "summary": {
             "trades": s.num_trades,
-            "total_pnl_rupees": s.total_pnl_rupees,
+            "total_pnl": s.total_pnl,
             "total_pnl_pct": s.total_pnl_pct,
             "win_pct": s.win_pct,
             "loss_pct": s.loss_pct,

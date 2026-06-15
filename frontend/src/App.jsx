@@ -107,7 +107,7 @@ function StrikeCriteria({ leg, u }) {
         </select>
       )}
       {(leg.criteria === "closest_premium" || leg.criteria === "premium_gte" || leg.criteria === "premium_lte") && (
-        <input type="number" value={leg.premium} onChange={(e) => u({ premium: e.target.value })} title="₹ premium" />
+        <input type="number" value={leg.premium} onChange={(e) => u({ premium: e.target.value })} title="premium (pts)" />
       )}
       {leg.criteria === "premium_range" && (<>
         <input type="number" value={leg.lower} onChange={(e) => u({ lower: e.target.value })} title="lower" />
@@ -331,7 +331,7 @@ export default function App() {
             {(s.ovSlOn || s.ovTgtOn) && (
               <div style={{ marginTop: 10 }}>
                 <select value={s.ovBasis} onChange={(e) => u({ ovBasis: e.target.value })}>
-                  <option value="PremiumPct">% of Premium</option><option value="Amount">₹ Max Loss / Profit</option>
+                  <option value="PremiumPct">% of Premium</option><option value="Points">Points (Max Loss / Profit)</option>
                 </select>
               </div>
             )}
@@ -425,7 +425,7 @@ export default function App() {
           </div>
           {sm && tab !== "optimizer" && (<>
           <div className="kpis">
-            <Tile k="Total P&L" v={"₹" + num(sm.total_pnl_rupees)} c={cls(sm.total_pnl_rupees)} />
+            <Tile k="Total P&L (pts)" v={num(sm.total_pnl)} c={cls(sm.total_pnl)} />
             <Tile k="NAV %" v={num(sm.total_pnl_pct) + "%"} c={cls(sm.total_pnl_pct)} />
             <Tile k="Trades" v={sm.trades} />
             <Tile k="Win Rate" v={num(sm.win_pct, 1) + "%"} c={sm.win_pct >= 50 ? "pos" : "neg"} />
@@ -498,8 +498,8 @@ export default function App() {
                 <thead><tr>
                   <th>#</th><th>Entry Date</th><th>Entry Time</th><th>Exit Date</th><th>Exit Time</th>
                   <th>Expiry</th><th>Type</th><th>Strike</th><th>B/S</th><th>Qty</th>
-                  <th>Entry ₹</th><th>Exit ₹</th><th>MAE %</th><th>MFE %</th><th>Reason</th>
-                  <th>P&L %</th><th>₹ P&L</th><th>Cumulative</th><th>% DD</th><th>Live DD</th>
+                  <th>Entry</th><th>Exit</th><th>MAE %</th><th>MFE %</th><th>Reason</th>
+                  <th>P&L %</th><th>Net P&L (pts)</th><th>Cumulative</th><th>% DD</th><th>Live DD</th>
                 </tr></thead>
                 <tbody>{res.trades.map((t) => {
                   const legs = t.legs && t.legs.length ? t.legs : [{}];
@@ -521,7 +521,7 @@ export default function App() {
                       <td className="pos">{lg.mfe != null ? num(lg.mfe) + "%" : ""}</td>
                       <td className="dim">{lg.reason || ""}</td>
                       <td className={cls(t.pnl_pct)}>{li === 0 ? num(t.pnl_pct) + "%" : ""}</td>
-                      <td className={cls(t.net_pnl_rupees)}>{li === 0 ? num(t.net_pnl_rupees) : ""}</td>
+                      <td className={cls(t.net_pnl)}>{li === 0 ? num(t.net_pnl) : ""}</td>
                       <td>{li === 0 ? num(t.cumulative) : ""}</td>
                       <td className="neg">{li === 0 ? num(t.dd_pct) + "%" : ""}</td>
                       <td className="neg">{li === 0 ? num(t.live_dd) + "%" : ""}</td>
