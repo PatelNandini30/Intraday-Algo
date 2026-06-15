@@ -14,8 +14,8 @@ use iengine::{Analysis, ExitReason, Overlay, TradeLegRow};
 const TRADE_HEADERS: &[&str] = &[
     "Trade", "Leg", "Index", "Entry Date", "Entry Time", "Exit Date", "Exit Time", "Expiry",
     "Entry Spot", "Exit Spot", "Type", "Strike", "B/S", "Qty", "Entry Price", "Exit Price",
-    "MAE %", "MFE %", "Net P&L", "% P&L", "Cumulative", "Peak", "DD", "% DD", "Lowest NAV",
-    "Live DD %", "Exit Reason",
+    "MAE %", "MFE %", "Net P&L", "% P&L", "CE P&L", "PE P&L", "Spot P&L", "Net MAE 1",
+    "Net MAE 2", "Cumulative", "Peak", "DD", "% DD", "Lowest NAV", "Live DD %", "Exit Reason",
 ];
 
 // ── Theme palette ───────────────────────────────────────────────────────────
@@ -260,6 +260,11 @@ fn write_trade_sheet(
             if let Some(t) = agg.get(&row.trade_id) {
                 ws.write_number_with_format(r, c, t.net_pnl, &f_cell(band, top, Some(sign_color(t.net_pnl)), PCT, FormatAlign::Right))?; c += 1;
                 ws.write_number_with_format(r, c, t.pnl_pct, &f_cell(band, top, Some(sign_color(t.pnl_pct)), PCT, FormatAlign::Right))?; c += 1;
+                ws.write_number_with_format(r, c, t.ce_pnl, &f_cell(band, top, Some(sign_color(t.ce_pnl)), PCT, FormatAlign::Right))?; c += 1;
+                ws.write_number_with_format(r, c, t.pe_pnl, &f_cell(band, top, Some(sign_color(t.pe_pnl)), PCT, FormatAlign::Right))?; c += 1;
+                ws.write_number_with_format(r, c, t.spot_pnl, &money())?; c += 1;
+                ws.write_number_with_format(r, c, t.net_mae1, &f_cell(band, top, Some(NEG), PCT, FormatAlign::Right))?; c += 1;
+                ws.write_number_with_format(r, c, t.net_mae2, &f_cell(band, top, Some(NEG), PCT, FormatAlign::Right))?; c += 1;
                 ws.write_number_with_format(r, c, t.cumulative, &money())?; c += 1;
                 ws.write_number_with_format(r, c, t.peak, &money())?; c += 1;
                 ws.write_number_with_format(r, c, t.dd, &money())?; c += 1;
@@ -267,10 +272,10 @@ fn write_trade_sheet(
                 ws.write_number_with_format(r, c, t.lowest_nav, &money())?; c += 1;
                 ws.write_number_with_format(r, c, t.live_dd, &f_cell(band, top, Some(NEG), PCT, FormatAlign::Right))?; c += 1;
             } else {
-                for _ in 0..8 { ws.write_string_with_format(r, c, "", &money())?; c += 1; }
+                for _ in 0..13 { ws.write_string_with_format(r, c, "", &money())?; c += 1; }
             }
         } else {
-            for _ in 0..8 { ws.write_string_with_format(r, c, "", &txt(FormatAlign::Right))?; c += 1; }
+            for _ in 0..13 { ws.write_string_with_format(r, c, "", &txt(FormatAlign::Right))?; c += 1; }
         }
         ws.write_string_with_format(r, c, reason_str(row.exit_reason), &f_cell(band, top, Some(MUTED), "", FormatAlign::Center))?;
         r += 1;

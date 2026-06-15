@@ -21,9 +21,17 @@ pub struct TradeAnalytics {
     /// Net P&L in POINTS (Σ leg points, no quantity multiplication — EOD convention).
     pub net_pnl: f64,
     pub pnl_pct: f64,
+    /// CE / PE leg P&L in POINTS (Σ per option type).
+    pub ce_pnl: f64,
+    pub pe_pnl: f64,
     pub ce_pnl_pct: f64,
     pub pe_pnl_pct: f64,
+    /// Underlying (index) move over the trade, in POINTS (exit spot − entry spot).
+    pub spot_pnl: f64,
     pub final_mae: f64,
+    /// The two Net-MAE cross-pairings (Final MAE = min of these).
+    pub net_mae1: f64,
+    pub net_mae2: f64,
     pub cumulative: f64,
     pub peak: f64,
     pub dd: f64,
@@ -55,6 +63,12 @@ pub struct Summary {
     pub max_loss_pct: f64,
     pub max_win_streak: u32,
     pub max_loss_streak: u32,
+    /// Outlier-stripped Live DD (most negative) excluding top-N & bottom-N
+    /// trades by %P&L, for N = 1, 2, 3 (EOD metrics.py:168-306).
+    pub outlier_live_dd: [f64; 3],
+    /// Sum of the top-N (positive) and bottom-N (negative) %P&L trades.
+    pub positive_outlier: [f64; 3],
+    pub negative_outlier: [f64; 3],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -177,6 +191,8 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
         let legs = &by_trade[&tid];
         let entry_spot = legs[0].entry_spot_x100 as f64; // hundredths
         let mut net_points_x100 = 0i64;
+        let mut ce_points_x100 = 0i64;
+        let mut pe_points_x100 = 0i64;
         let mut ce_pp = 0.0f64;
         let mut pe_pp = 0.0f64;
         // Net-MAE pairing accumulators.
@@ -190,8 +206,14 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
                 0.0
             };
             match l.opt {
-                OptType::Ce => ce_pp += leg_pct,
-                OptType::Pe => pe_pp += leg_pct,
+                OptType::Ce => {
+                    ce_pp += leg_pct;
+                    ce_points_x100 += l.net_pnl_x100;
+                }
+                OptType::Pe => {
+                    pe_pp += leg_pct;
+                    pe_points_x100 += l.net_pnl_x100;
+                }
             }
             if is_bullish(l.opt, l.side) {
                 bull_mae += l.mae_pct;
@@ -211,6 +233,7 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
         let nm1 = bull_mae + bear_mfe;
         let nm2 = bull_mfe + bear_mae;
         let final_mae = nm1.min(nm2);
+        let spot_pnl = (legs[0].exit_spot_x100 - legs[0].entry_spot_x100) as f64 / 100.0;
 
         let cumulative = prev_cum * (1.0 + pnl_pct / 100.0);
         let peak = prev_peak.max(cumulative);
@@ -232,9 +255,14 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
             exit_minute: legs.iter().map(|l| l.exit_minute).max().unwrap(),
             net_pnl: net_points_x100 as f64 / 100.0,
             pnl_pct,
+            ce_pnl: ce_points_x100 as f64 / 100.0,
+            pe_pnl: pe_points_x100 as f64 / 100.0,
             ce_pnl_pct: ce_pp,
             pe_pnl_pct: pe_pp,
+            spot_pnl,
             final_mae,
+            net_mae1: nm1,
+            net_mae2: nm2,
             cumulative,
             peak,
             dd,
@@ -304,6 +332,37 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
         mw = mw.max(cw); ml2 = ml2.max(clo);
     }
 
+    // Outlier analysis: rank by %P&L; for N=1,2,3 strip the top-N and bottom-N
+    // trades, rebuild the NAV chain over the rest and take the worst Live DD.
+    let mut ranked: Vec<usize> = (0..n).collect();
+    ranked.sort_by(|&a, &b| trades[a].pnl_pct.partial_cmp(&trades[b].pnl_pct).unwrap_or(std::cmp::Ordering::Equal));
+    let mut outlier_live_dd = [0.0f64; 3];
+    let mut positive_outlier = [0.0f64; 3];
+    let mut negative_outlier = [0.0f64; 3];
+    for k in 0..3 {
+        let nn = k + 1;
+        positive_outlier[k] = ranked.iter().rev().take(nn).map(|&i| trades[i].pnl_pct).sum();
+        negative_outlier[k] = ranked.iter().take(nn).map(|&i| trades[i].pnl_pct).sum();
+        if n > 2 * nn {
+            use std::collections::HashSet;
+            let mut excl: HashSet<usize> = HashSet::new();
+            for &i in ranked.iter().take(nn) { excl.insert(i); }
+            for &i in ranked.iter().rev().take(nn) { excl.insert(i); }
+            let (mut pc, mut pp, mut worst) = (100.0f64, 100.0f64, 0.0f64);
+            for (i, t) in trades.iter().enumerate() {
+                if excl.contains(&i) { continue; }
+                let cum = pc * (1.0 + t.pnl_pct / 100.0);
+                let peak = pp.max(cum);
+                let lowest = pc * (1.0 + t.final_mae / 100.0);
+                let ldd = if pp != 0.0 { (lowest / pp - 1.0) * 100.0 } else { 0.0 };
+                worst = worst.min(ldd);
+                pc = cum;
+                pp = peak;
+            }
+            outlier_live_dd[k] = worst;
+        }
+    }
+
     Summary {
         num_trades: n,
         total_pnl,
@@ -324,6 +383,9 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
         max_loss_pct,
         max_win_streak: mw,
         max_loss_streak: ml2,
+        outlier_live_dd,
+        positive_outlier,
+        negative_outlier,
     }
 }
 
