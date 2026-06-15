@@ -17,6 +17,7 @@ use idata::DataStore;
 
 use crate::analytics::Analysis;
 use crate::engine::TradeLegRow;
+use crate::strategy::{SpotAdjust, SpotDir, StopBasis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidcapMode {
@@ -39,6 +40,57 @@ pub struct MidcapConfig {
     /// Midcap index symbol in the store (its spot = the index level).
     pub symbol: String,
     pub legs: Vec<MidcapLeg>,
+    /// Independent spot adjustment evaluated on the *Midcap* index: when the
+    /// Midcap spot moves by the configured amount from entry, the Midcap leg
+    /// exits early at that bar (the NIFTY side is untouched). `None` = hold to
+    /// the NIFTY trade's scheduled exit.
+    #[serde(default)]
+    pub spot_adjust: Option<SpotAdjust>,
+}
+
+/// First bar (from `entry_bar`+1 through `exit_bar`) at which the Midcap index
+/// spot breaches the rise/fall threshold. Mirrors `engine::compute_spot_cap` but
+/// runs on the Midcap store. `None` = never breached within the window.
+fn midcap_spot_cap(
+    store: &DataStore,
+    entry_spot_x100: i64,
+    entry_day: NaiveDate,
+    entry_bar: u16,
+    exit_day: NaiveDate,
+    exit_bar: u16,
+    adj: &SpotAdjust,
+) -> Option<(NaiveDate, u16)> {
+    let amt = match adj.basis {
+        StopBasis::Pct | StopBasis::UnderlyingPct => entry_spot_x100 as f64 * adj.value / 100.0,
+        StopBasis::Points | StopBasis::UnderlyingPts => adj.value * 100.0,
+    };
+    let rise = entry_spot_x100 as f64 + amt;
+    let fall = entry_spot_x100 as f64 - amt;
+    let days = store.trading().days();
+    let i0 = days.binary_search(&entry_day).ok()?;
+    let i1 = days.binary_search(&exit_day).ok()?;
+    for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+        let snap = match store.day(*day) {
+            Some(s) => s,
+            None => continue,
+        };
+        let start = if di == i0 { entry_bar + 1 } else { 0 };
+        let end = if di == i1 { exit_bar } else { BARS_PER_DAY - 1 };
+        for bar in start..=end {
+            if let Some(s) = snap.spot_bar(bar) {
+                let c = s[3] as f64;
+                let hit = match adj.dir {
+                    SpotDir::Rise => c >= rise,
+                    SpotDir::Fall => c <= fall,
+                    SpotDir::Both => c >= rise || c <= fall,
+                };
+                if hit {
+                    return Some((*day, bar));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Combined per-trade row.
@@ -112,13 +164,22 @@ pub fn compute_overlay(
         let n_mae = *nmae.get(&t.trade_id).unwrap_or(&0.0);
         let n_mfe = *nmfe.get(&t.trade_id).unwrap_or(&0.0);
 
-        let entry_spot = midcap
-            .day(t.entry_date)
-            .and_then(|s| s.spot_bar(eb))
-            .map(|s| s[3] as f64 / 100.0);
+        let entry_spot_x100 = midcap.day(t.entry_date).and_then(|s| s.spot_bar(eb)).map(|s| s[3] as i64);
+        let entry_spot = entry_spot_x100.map(|v| v as f64 / 100.0);
+
+        // Independent Midcap spot adjustment: truncate the Midcap leg early at the
+        // first bar the Midcap index breaches the threshold (NIFTY side unchanged).
+        let (xd_eff, xb_eff) = match (&cfg.spot_adjust, entry_spot_x100) {
+            (Some(adj), Some(e)) if e != 0 => {
+                midcap_spot_cap(midcap, e, t.entry_date, eb, t.exit_date, xb, adj)
+                    .unwrap_or((t.exit_date, xb))
+            }
+            _ => (t.exit_date, xb),
+        };
+
         let exit_spot = midcap
-            .day(t.exit_date)
-            .and_then(|s| s.spot_bar(xb))
+            .day(xd_eff)
+            .and_then(|s| s.spot_bar(xb_eff))
             .map(|s| s[3] as f64 / 100.0);
 
         let (entry_spot, exit_spot) = match (entry_spot, exit_spot) {
@@ -130,7 +191,7 @@ pub fn compute_overlay(
             }
         };
 
-        let no_of_days = (t.exit_date - t.entry_date).num_days();
+        let no_of_days = (xd_eff - t.entry_date).num_days();
         let raw = exit_spot - entry_spot;
 
         let (mut leg_pnl_pct_frac, mut roll_repr, mut tot_mae, mut tot_mfe) = (0.0, 0.0, 0.0, 0.0);
@@ -147,12 +208,15 @@ pub fn compute_overlay(
             leg_pnl_pct_frac += pnl_pct;
             roll_repr += rr;
 
-            // Carry-adjusted MAE/MFE over (entry_bar, exit] minutes.
-            let f_entry = entry_spot * (1.0 + csign * roll);
+            // Carry-adjusted MAE/MFE over (entry_bar, effective-exit] minutes.
+            // EOD (midcap_overlay.py:226,236): the carry on the hypothetical price
+            // is ALWAYS positive (no position sign) — both f_entry and the per-day
+            // carry use +cost; the BUY/SELL sign only flips which extreme is adverse.
+            let f_entry = entry_spot * (1.0 + roll);
             let (mut max_fh, mut min_fl) = (f64::MIN, f64::MAX);
             let days = midcap.trading().days();
             if let (Ok(i0), Ok(i1)) =
-                (days.binary_search(&t.entry_date), days.binary_search(&t.exit_date))
+                (days.binary_search(&t.entry_date), days.binary_search(&xd_eff))
             {
                 for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
                     let snap = match midcap.day(*day) {
@@ -160,8 +224,8 @@ pub fn compute_overlay(
                         None => continue,
                     };
                     let start = if di == i0 { eb + 1 } else { 0 };
-                    let end = if di == i1 { xb } else { BARS_PER_DAY - 1 };
-                    let cr = csign * cost / 100.0 * ((t.exit_date - *day).num_days() as f64) / 30.0;
+                    let end = if di == i1 { xb_eff } else { BARS_PER_DAY - 1 };
+                    let cr = cost / 100.0 * ((xd_eff - *day).num_days() as f64) / 30.0;
                     for bar in start..=end {
                         if let Some(s) = snap.spot_bar(bar) {
                             let h = s[1] as f64 / 100.0 * (1.0 + cr);
@@ -291,6 +355,7 @@ mod tests {
         let cfg = MidcapConfig {
             symbol: "MIDCPNIFTY".into(),
             legs: vec![MidcapLeg { mode: MidcapMode::Spot, position: PosSide::Sell, cost_pct_per_month: 0.0 }],
+            spot_adjust: None,
         };
         let ov = compute_overlay(&a, &rows, &store, &cfg);
         assert_eq!(ov.trades.len(), 1);
@@ -306,6 +371,92 @@ mod tests {
         // SELL: MAE=(1-10100/10000)*100=-1.0, MFE=(1-10090/10000)*100=-0.9.
         assert!((c.midcap_mae - (-1.0)).abs() < 1e-6, "midcap_mae={}", c.midcap_mae);
         assert!((c.midcap_mfe - (-0.9)).abs() < 1e-6, "midcap_mfe={}", c.midcap_mfe);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Hypothetical (cost) Midcap MAE/MFE vs the EOD formula (midcap_overlay.py:
+    // 226/236): carry on the hypothetical price is ALWAYS positive (no position
+    // sign); position only flips which extreme is adverse. BUY leg here.
+    #[test]
+    fn overlay_hypothetical_cost_mae_mfe() {
+        let root = std::env::temp_dir().join(format!("overlay_hyp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap = root.join("MIDCPNIFTY/snapshots");
+        std::fs::create_dir_all(&snap).unwrap();
+        let d0 = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2025, 1, 7).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2025, 1, 8).unwrap();
+        // D0: entry close 10000 @ bar5.
+        let mut b0 = DaySnapshotBuilder::new("MIDCPNIFTY", to_days(d0), BARS_PER_DAY, SS);
+        b0.set_spot(5, 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        b0.write(&snap.join("2025-01-06.its2")).unwrap();
+        // D1: bar100 high 10050, low 9900.
+        let mut b1 = DaySnapshotBuilder::new("MIDCPNIFTY", to_days(d1), BARS_PER_DAY, SS);
+        b1.set_spot(100, 1_000_000, 1_005_000, 990_000, 1_000_000);
+        b1.write(&snap.join("2025-01-07.its2")).unwrap();
+        // D2: bar200 high 10200/low 10100; bar360 exit close 10150.
+        let mut b2 = DaySnapshotBuilder::new("MIDCPNIFTY", to_days(d2), BARS_PER_DAY, SS);
+        b2.set_spot(200, 1_010_000, 1_020_000, 1_010_000, 1_015_000);
+        b2.set_spot(360, 1_015_000, 1_015_000, 1_015_000, 1_015_000);
+        b2.write(&snap.join("2025-01-08.its2")).unwrap();
+        std::fs::write(root.join("MIDCPNIFTY/expiries.json"), b"{}").unwrap();
+        let store = DataStore::open(&root, "MIDCPNIFTY").unwrap();
+
+        // NIFTY trade spanning D0 bar5 -> D2 bar360.
+        let mut row = leg_row(1, 0, 2_300_000, 0.0, 0.0, d0, 5, 360);
+        row.exit_date = d2;
+        let a = analyze(&[row.clone()]);
+        let cfg = MidcapConfig {
+            symbol: "MIDCPNIFTY".into(),
+            legs: vec![MidcapLeg { mode: MidcapMode::Hypothetical, position: PosSide::Buy, cost_pct_per_month: 3.0 }],
+            spot_adjust: None,
+        };
+        let ov = compute_overlay(&a, &[row], &store, &cfg);
+        let c = &ov.trades[0];
+        // roll = 3% * 2cal-days / 30 = 0.002 → f_entry = 10000*1.002 = 10020 (NO csign).
+        // leg pnl% (BUY) = raw% + csign*roll = (150/10000) - 0.002 = 0.013 → 1.3%.
+        assert!((c.midcap_leg_pnl_pct - 1.3).abs() < 1e-6, "leg%={}", c.midcap_leg_pnl_pct);
+        // D1 carry cr=3%*1/30=0.001: high 10050*1.001=10060.05, low 9900*1.001=9909.9.
+        // D2 carry cr=0: high 10200, low 10100. max_fh=10200, min_fl=9909.9.
+        // BUY: MAE=(9909.9/10020-1)*100=-1.098802, MFE=(10200/10020-1)*100=1.796407.
+        assert!((c.midcap_mae - (-1.0988024)).abs() < 1e-4, "mae={}", c.midcap_mae);
+        assert!((c.midcap_mfe - 1.7964072).abs() < 1e-4, "mfe={}", c.midcap_mfe);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_midcap_spot_adjust_truncates() {
+        let root = std::env::temp_dir().join(format!("overlay_msa_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap = root.join("MIDCPNIFTY/snapshots");
+        std::fs::create_dir_all(&snap).unwrap();
+        let day = NaiveDate::from_ymd_opt(2025, 1, 29).unwrap();
+        // Midcap: entry bar5 = 10000; bar100 close 10060 (+0.6%, breaches +0.5% rise);
+        // bar360 = 10100 (the un-truncated exit).
+        let mut b = DaySnapshotBuilder::new("MIDCPNIFTY", to_days(day), BARS_PER_DAY, SS);
+        b.set_spot(5, 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        b.set_spot(100, 1_006_000, 1_006_000, 1_005_000, 1_006_000);
+        b.set_spot(360, 1_010_000, 1_010_000, 1_009_000, 1_010_000);
+        b.write(&snap.join("2025-01-29.its2")).unwrap();
+        std::fs::write(root.join("MIDCPNIFTY/expiries.json"), b"{}").unwrap();
+        let store = DataStore::open(&root, "MIDCPNIFTY").unwrap();
+
+        let rows = vec![leg_row(1, 23000, 2_300_000, -0.5, 0.5, day, 5, 360)];
+        let a = analyze(&rows);
+        let cfg = MidcapConfig {
+            symbol: "MIDCPNIFTY".into(),
+            legs: vec![MidcapLeg { mode: MidcapMode::Spot, position: PosSide::Sell, cost_pct_per_month: 0.0 }],
+            spot_adjust: Some(SpotAdjust { dir: SpotDir::Rise, basis: StopBasis::Pct, value: 0.5, reentry: false }),
+        };
+        let ov = compute_overlay(&a, &rows, &store, &cfg);
+        let c = &ov.trades[0];
+        // Exit truncated to bar100 (10060), not bar360 (10100).
+        assert!((c.midcap_exit_spot - 10060.0).abs() < 1e-6, "exit_spot={}", c.midcap_exit_spot);
+        // SELL, +0.6% move → midcap leg pnl% = -0.6%.
+        assert!((c.midcap_leg_pnl_pct - (-0.6)).abs() < 1e-6, "pnl={}", c.midcap_leg_pnl_pct);
+        // MAE/MFE over bars 6..=100: only bar100 (high 10060, low 10050) ÷ 10000.
+        assert!((c.midcap_mae - (-0.6)).abs() < 1e-6, "mae={}", c.midcap_mae);
+        assert!((c.midcap_mfe - (-0.5)).abs() < 1e-6, "mfe={}", c.midcap_mfe);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

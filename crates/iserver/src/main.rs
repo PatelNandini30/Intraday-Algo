@@ -63,6 +63,9 @@ struct MidcapReq {
     position: String,
     #[serde(default)]
     cost: f64,
+    /// Independent spot adjustment evaluated on the Midcap index (null = none).
+    #[serde(default)]
+    spot_adjust: Option<iengine::SpotAdjust>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +138,7 @@ async fn run_backtest_ep(
                 let cfg = MidcapConfig {
                     symbol: mc.symbol.clone(),
                     legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: mc.cost }],
+                    spot_adjust: mc.spot_adjust,
                 };
                 let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
                 json["overlay"] = serde_json::json!({
@@ -203,6 +207,7 @@ async fn export_xlsx_ep(
                 let cfg = MidcapConfig {
                     symbol: mc.symbol.clone(),
                     legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: mc.cost }],
+                    spot_adjust: mc.spot_adjust,
                 };
                 let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
                 return ireport::workbook_bytes_overlay(&req.strategy.symbol, &res.rows, &a, &ov);

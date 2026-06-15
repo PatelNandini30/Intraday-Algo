@@ -265,6 +265,7 @@ fn main() -> anyhow::Result<()> {
                 let cfg = MidcapConfig {
                     symbol: midcap_symbol.clone(),
                     legs: vec![MidcapLeg { mode, position: pos, cost_pct_per_month: midcap_cost }],
+                    spot_adjust: None,
                 };
                 Some((iengine::compute_overlay(&a, &res.rows, &mstore, &cfg), mode, pos))
             } else {

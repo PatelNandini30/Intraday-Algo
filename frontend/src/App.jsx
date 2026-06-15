@@ -227,6 +227,7 @@ const DEFAULT = {
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
   saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false,
+  msaOn: false, msaDir: "Both", msaBasis: "Pct", msaVal: 1,
   rollOn: false, rollMinDays: 2, rollStrike: "Fresh",
   squareOff: "Partial",
   fixedDates: [],
@@ -294,7 +295,7 @@ export default function App() {
     setBusy(true); setErr(null); setRes(null); setOverlay(null);
     try {
       const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
-      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost) };
+      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: (s.saOn && s.msaOn) ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
       const r = await fetch("/backtest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const data = await r.json();
@@ -306,7 +307,7 @@ export default function App() {
   async function exportXlsx() {
     try {
       const body = { strategy: buildStrategy(s), from: s.fromDate, to: s.toDate };
-      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost) };
+      if (s.mcOn) body.midcap = { symbol: s.mcSymbol, mode: s.mcMode, position: s.mcPos, cost: Number(s.mcCost), spot_adjust: (s.saOn && s.msaOn) ? { dir: s.msaDir, basis: s.msaBasis, value: Number(s.msaVal) } : null };
       const r = await fetch("/backtest/xlsx", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error(await r.text());
       const blob = await r.blob();
@@ -447,6 +448,17 @@ export default function App() {
                 <Toggle on={s.saReentry} set={(v) => u({ saReentry: v })} label="re-enter" />
               </span>)}
             </div>
+            {s.mcOn && (
+              <div className="lc-advrow" style={{ marginTop: 8 }}>
+                <Toggle on={s.msaOn} set={(v) => u({ msaOn: v })} label="Midcap Spot Adjustment" />
+                {s.msaOn && (<span className="sub-inline">
+                  <span className="sub">on midcap index</span>
+                  <Seg value={s.msaDir} onChange={(v) => u({ msaDir: v })} options={[["Rise", "Rise"], ["Fall", "Fall"], ["Both", "Both"]]} />
+                  <input type="number" step="0.1" value={s.msaVal} onChange={(e) => u({ msaVal: e.target.value })} />
+                  <Basis v={s.msaBasis} on={(x) => u({ msaBasis: x })} />
+                </span>)}
+              </div>
+            )}
             <div className="lc-advrow" style={{ marginTop: 8 }}>
               <Toggle on={s.rollOn} set={(v) => u({ rollOn: v })} label="Rollover" />
               {s.rollOn && (<span className="sub-inline">

@@ -20,7 +20,7 @@ pub use engine::{
 };
 pub use strategy::{
     EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, Segment,
-    StopBasis, StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,
+    SpotAdjust, SpotDir, StopBasis, StopLevel, StopSpec, Strategy, StrikeMode, TimingSpec, TrailSpec,
 };
 
 /// Engine ABI marker.
