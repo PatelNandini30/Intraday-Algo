@@ -135,6 +135,39 @@ fn nearest_idx(strikes: &[i64], v: i64) -> Option<usize> {
     }
 }
 
+/// Strike step (x100), derived as the smallest positive gap in the grid.
+/// Matches the EOD fixed interval table for standard indices (NIFTY 50, etc.).
+fn grid_interval(strikes: &[i64]) -> i64 {
+    let mut step = i64::MAX;
+    for w in strikes.windows(2) {
+        let d = w[1] - w[0];
+        if d > 0 && d < step {
+            step = d;
+        }
+    }
+    if step == i64::MAX {
+        0
+    } else {
+        step
+    }
+}
+
+/// ATM strike value (x100) per EOD: `round(spot/interval)*interval` with
+/// banker's rounding (round-half-to-even — Python `round()`).
+fn atm_value(strikes: &[i64], spot_x100: i64) -> Option<i64> {
+    let interval = grid_interval(strikes);
+    if interval <= 0 {
+        return strikes.get(nearest_idx(strikes, spot_x100)?).copied();
+    }
+    let q = spot_x100 as f64 / interval as f64;
+    Some((q.round_ties_even() as i64) * interval)
+}
+
+/// Snap a target strike value to the nearest strike that exists in the grid.
+fn snap_to_grid(strikes: &[i64], target: i64) -> Option<i64> {
+    strikes.get(nearest_idx(strikes, target)?).copied()
+}
+
 /// Resolve ATM-relative strike modes off the ladder. Returns `None` for the
 /// premium-based modes (handled by [`resolve_strike`]).
 fn resolve_offset_strike(
@@ -143,24 +176,31 @@ fn resolve_offset_strike(
     opt: OptType,
     mode: StrikeMode,
 ) -> Option<i64> {
-    let atm = nearest_idx(strikes, spot_x100)?;
-    let idx: Option<usize> = match mode {
-        StrikeMode::Atm => Some(atm),
+    let interval = grid_interval(strikes);
+    let atm = atm_value(strikes, spot_x100)?;
+    // EOD computes strike VALUES (atm ± N*interval), then snaps to the grid.
+    let target: i64 = match mode {
+        StrikeMode::Atm => atm,
         StrikeMode::Otm(n) => match opt {
-            OptType::Ce => atm.checked_add(n as usize),
-            OptType::Pe => atm.checked_sub(n as usize),
+            OptType::Ce => atm + n as i64 * interval,
+            OptType::Pe => atm - n as i64 * interval,
         },
         StrikeMode::Itm(n) => match opt {
-            OptType::Ce => atm.checked_sub(n as usize),
-            OptType::Pe => atm.checked_add(n as usize),
+            OptType::Ce => atm - n as i64 * interval,
+            OptType::Pe => atm + n as i64 * interval,
         },
         StrikeMode::PctOfAtm { pct, dir } => {
-            let target = (spot_x100 as f64 * (1.0 + dir as f64 * pct / 100.0)).round() as i64;
-            return nearest_idx(strikes, target).map(|i| strikes[i]);
+            // shift = spot*|pct|/100; snap raw to interval via banker's rounding.
+            let raw = spot_x100 as f64 * (1.0 + dir as f64 * pct / 100.0);
+            if interval > 0 {
+                ((raw / interval as f64).round_ties_even() as i64) * interval
+            } else {
+                raw.round() as i64
+            }
         }
         _ => return None,
     };
-    idx.and_then(|i| strikes.get(i).copied())
+    snap_to_grid(strikes, target)
 }
 
 /// Pick the strike whose premium is closest to `target_x100`, EOD tie-breaks:
@@ -204,7 +244,9 @@ fn resolve_strike(
     if let Some(s) = resolve_offset_strike(strikes, spot_x100, opt, mode) {
         return Some(s);
     }
-    let atm_strike = strikes[nearest_idx(strikes, spot_x100)?];
+    let interval = grid_interval(strikes);
+    // ATM reference (banker's-rounded value snapped to an existing strike).
+    let atm_strike = snap_to_grid(strikes, atm_value(strikes, spot_x100)?)?;
 
     // Premium of every strike for this option at the entry minute.
     let chain: Vec<(i64, i64)> = strikes
@@ -223,8 +265,9 @@ fn resolve_strike(
     };
 
     match mode {
+        // CLOSEST_PREMIUM tie-break is CE-max / PE-min only (no |strike-atm|).
         StrikeMode::ClosestPremium(t) => {
-            pick_by_premium(&chain, (t * 100.0).round() as i64, atm_strike, opt)
+            pick_closest_premium(&chain, (t * 100.0).round() as i64, opt)
         }
         StrikeMode::PremiumGte(t) => {
             let tx = (t * 100.0).round() as i64;
@@ -244,17 +287,40 @@ fn resolve_strike(
         }
         StrikeMode::StraddleWidth { mult, dir } => {
             let s = straddle()?;
-            let shift = (mult * s as f64 * dir as f64).round() as i64;
-            let target = atm_strike + shift;
-            nearest_idx(strikes, target).map(|i| strikes[i])
+            // raw = atm ± mult*straddle; snap to interval via banker's rounding.
+            let raw = atm_strike as f64 + mult * s as f64 * dir as f64;
+            let target = if interval > 0 {
+                ((raw / interval as f64).round_ties_even() as i64) * interval
+            } else {
+                raw.round() as i64
+            };
+            snap_to_grid(strikes, target)
         }
+        // ATM_STRADDLE_PREMIUM_% reduces to CLOSEST_PREMIUM on the % target.
         StrikeMode::AtmStraddlePremPct(pct) => {
             let s = straddle()?;
             let target = (pct / 100.0 * s as f64).round() as i64;
-            pick_by_premium(&chain, target, atm_strike, opt)
+            pick_closest_premium(&chain, target, opt)
         }
         _ => None,
     }
+}
+
+/// CLOSEST_PREMIUM pick (EOD base.py:3292-3344): min |prem - target|; on a tie,
+/// CE prefers the HIGHER strike, PE the LOWER strike.
+fn pick_closest_premium(chain: &[(i64, i64)], target_x100: i64, opt: OptType) -> Option<i64> {
+    chain
+        .iter()
+        .min_by(|a, b| {
+            (a.1 - target_x100)
+                .abs()
+                .cmp(&(b.1 - target_x100).abs())
+                .then(match opt {
+                    OptType::Ce => b.0.cmp(&a.0), // prefer higher strike
+                    OptType::Pe => a.0.cmp(&b.0), // prefer lower strike
+                })
+        })
+        .map(|x| x.0)
 }
 
 /// A premium amount (`*100`) for a basis and a pct/points spec.
