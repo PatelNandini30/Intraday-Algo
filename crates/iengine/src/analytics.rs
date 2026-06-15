@@ -270,18 +270,31 @@ fn summarize(trades: &[TradeAnalytics]) -> Summary {
     let live_dd_max = live_dds.iter().cloned().fold(0.0, f64::min);
     let live_dd_avg = live_dds.iter().sum::<f64>() / n as f64;
 
-    // CAGR off the compounding NAV.
+    // CAGR off the compounding NAV (EOD base.py:999-1006: years = max(days/365, 0.01)).
     let final_nav = trades.last().unwrap().cumulative;
-    let span_days = (trades.last().unwrap().exit_date - trades[0].entry_date).num_days().max(1) as f64;
-    let years = (span_days / 365.25).max(1.0 / 365.25);
+    let span_days = (trades.last().unwrap().exit_date - trades[0].entry_date).num_days() as f64;
+    let years = (span_days / 365.0).max(0.01);
     let cagr = ((final_nav / 100.0).powf(1.0 / years) - 1.0) * 100.0;
     let car_mdd = if max_dd_pct.abs() > 1e-9 { (cagr / 100.0) / max_dd_pct.abs() } else { 0.0 };
 
-    let gross_win: f64 = wins.iter().sum();
-    let gross_loss: f64 = losses.iter().sum::<f64>().abs();
-    let profit_factor = if gross_loss > 1e-9 { gross_win / gross_loss } else { 0.0 };
-    let reward_to_risk = if avg_loss_pct.abs() > 1e-9 { avg_win_pct / avg_loss_pct.abs() } else { 0.0 };
-    let expectancy = total_pnl_pct / n as f64; // average %P&L per trade
+    // Profit factor & reward:risk use Net P&L (points), not %P&L (EOD base.py:972).
+    let wins_pts: Vec<f64> = trades.iter().map(|t| t.net_pnl).filter(|p| *p > 0.0).collect();
+    let losses_pts: Vec<f64> = trades.iter().map(|t| t.net_pnl).filter(|p| *p < 0.0).collect();
+    let gross_win: f64 = wins_pts.iter().sum();
+    let gross_loss: f64 = losses_pts.iter().sum::<f64>().abs();
+    let profit_factor = if gross_loss > 1e-9 {
+        gross_win / gross_loss
+    } else if gross_win > 0.0 {
+        999.99
+    } else {
+        0.0
+    };
+    let avg_win_pts = if wins_pts.is_empty() { 0.0 } else { gross_win / wins_pts.len() as f64 };
+    let avg_loss_pts = if losses_pts.is_empty() { 0.0 } else { -gross_loss / losses_pts.len() as f64 };
+    let reward_to_risk = if avg_loss_pts.abs() > 1e-9 { avg_win_pts.abs() / avg_loss_pts.abs() } else { 0.0 };
+    // Expectancy (EOD base.py:1065): (avgWin%/|avgLoss%|)*(win%/100) - (loss%/100).
+    let exp_ratio = if avg_loss_pct.abs() > 1e-9 { avg_win_pct / avg_loss_pct.abs() } else { 0.0 };
+    let expectancy = exp_ratio * (win_pct / 100.0) - (loss_pct / 100.0);
     let max_win_pct = wins.iter().cloned().fold(0.0, f64::max);
     let max_loss_pct = losses.iter().cloned().fold(0.0, f64::min);
     // win/loss streaks (chronological).
