@@ -881,6 +881,9 @@ pub fn run_backtest_aux(
         }
     });
 
+    // Rollover fixed-strike cache (per leg), persists across the run's trades.
+    let mut fixed_strikes: Vec<Option<i64>> = vec![None; strat.legs.len()];
+
     if let Some(dates) = fixed_dates {
         for d in dates {
             if d < from || d > to || d < first_day || d > last_day {
@@ -905,7 +908,7 @@ pub fn run_backtest_aux(
                 continue;
             }
             trade_id += 1;
-            match price_trade(store, strat, aux, cycle, trade_id, Some(d)) {
+            match price_trade(store, strat, aux, cycle, trade_id, Some(d), &mut fixed_strikes) {
                 Some(mut rows) => result.rows.append(&mut rows),
                 None => {
                     trade_id -= 1;
@@ -942,7 +945,7 @@ pub fn run_backtest_aux(
         }
 
         trade_id += 1;
-        match price_trade(store, strat, aux, cycle, trade_id, None) {
+        match price_trade(store, strat, aux, cycle, trade_id, None, &mut fixed_strikes) {
             Some(mut rows) => result.rows.append(&mut rows),
             None => {
                 trade_id -= 1;
@@ -963,6 +966,7 @@ fn price_trade(
     cycle: NaiveDate,
     trade_id: u32,
     entry_override: Option<NaiveDate>,
+    fixed_strikes: &mut [Option<i64>],
 ) -> Option<Vec<TradeLegRow>> {
     let cal = store.expiries();
     let trading = store.trading();
@@ -989,7 +993,7 @@ fn price_trade(
             for (li, leg) in strat.legs.iter().enumerate() {
                 let id = li as u32 + 1;
                 let priced = match leg.segment {
-                    Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle, entry_override),
+                    Segment::Options => price_leg(store, strat, leg, id, trade_id, cycle, entry_override, fixed_strikes),
                     Segment::Futures => aux
                         .futures
                         .as_ref()
@@ -1241,6 +1245,7 @@ fn price_leg(
     trade_id: u32,
     cycle: NaiveDate,
     entry_override: Option<NaiveDate>,
+    fixed_strikes: &mut [Option<i64>],
 ) -> Option<Vec<TradeLegRow>> {
     let trading = store.trading();
     let (expiry, roll_count) = rolled_expiry(store, strat, leg, leg_traded_expiry(store.expiries(), cycle, leg.expiry)?);
@@ -1265,17 +1270,31 @@ fn price_leg(
     let fresh = re.map(|r| r.fresh).unwrap_or(true);
     let mut sl_used = 0u32;
     let mut tgt_used = 0u32;
-    let mut forced_strike: Option<i64> = None;
+    // Rollover fixed-strike: reuse the cached first-trade strike on rolled trades.
+    let idx = (leg_id - 1) as usize;
+    let roll_fixed = strat.rollover_strike_mode == crate::strategy::RollStrike::Fixed;
+    let cached_fixed = if roll_fixed { fixed_strikes.get(idx).copied().flatten() } else { None };
+    let mut forced_strike: Option<i64> = cached_fixed;
+    let mut first = true;
     let mut cur_side = leg.side;
     let mut rows = Vec::new();
 
     loop {
         let mut cleg = *leg;
         cleg.side = cur_side;
+        // First entry: use the rollover-fixed strike if cached; re-entries follow
+        // the re-entry fresh/fixed flag.
+        let use_forced = if first { forced_strike } else if fresh { None } else { forced_strike };
         let row = price_one(
             store, strat, &cleg, leg_id, trade_id, expiry, entry_day, entry_bar, exit_day, exit_bar,
-            if fresh { None } else { forced_strike }, roll_count,
+            use_forced, roll_count,
         )?;
+        if first && roll_fixed && cached_fixed.is_none() {
+            if let Some(slot) = fixed_strikes.get_mut(idx) {
+                *slot = Some(row.strike_x100);
+            }
+        }
+        first = false;
         forced_strike = Some(row.strike_x100);
         let reason = row.exit_reason;
         let ex_day = row.exit_date;
@@ -1889,7 +1908,7 @@ mod tests {
     }
 
     fn strat(leg: Leg) -> Strategy {
-        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None, square_off: Default::default() }
+        Strategy { symbol: "NIFTY".into(), lot_size: 75, slippage_pct: 0.0, legs: vec![leg], overall: None, filter: None, spot_adjust: None, rollover_min_days: None, square_off: Default::default(), rollover_strike_mode: Default::default() }
     }
 
     #[test]

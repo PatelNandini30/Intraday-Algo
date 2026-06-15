@@ -328,6 +328,19 @@ pub enum SpotDir {
     Both,
 }
 
+/// Strike behaviour across rollovers (EOD gae.py:4866-4883). Fresh re-resolves
+/// the strike on each rolled trade; Fixed reuses the first trade's strike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RollStrike {
+    Fresh,
+    Fixed,
+}
+impl Default for RollStrike {
+    fn default() -> Self {
+        RollStrike::Fresh
+    }
+}
+
 /// Square-off mode when a per-leg SL/target fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SquareOff {
@@ -353,6 +366,9 @@ pub struct Strategy {
     /// Square-off mode for per-leg SL/target (partial = independent legs).
     #[serde(default)]
     pub square_off: SquareOff,
+    /// Strike behaviour across rollovers (fresh re-resolve vs fixed reuse).
+    #[serde(default)]
+    pub rollover_strike_mode: RollStrike,
     /// Optional portfolio SL/target (combined MTM across all legs).
     #[serde(default)]
     pub overall: Option<OverallStop>,

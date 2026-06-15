@@ -474,6 +474,7 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
         spot_adjust: None,
         rollover_min_days: None,
         square_off: Default::default(),
+        rollover_strike_mode: Default::default(),
         legs,
     })
 }

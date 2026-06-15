@@ -90,7 +90,7 @@ function buildStrategy(s) {
   const filter = fixed.length ? { weekdays: [], allow_dates: fixed, block_dates: [] } : null;
   const spot_adjust = s.saOn ? { dir: s.saDir, basis: s.saBasis, value: Number(s.saVal), reentry: !!s.saReentry } : null;
   const rollover_min_days = s.rollOn ? Number(s.rollMinDays) : null;
-  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, square_off: s.squareOff, legs };
+  return { symbol: s.symbol, lot_size: Number(s.lotSize), slippage_pct: Number(s.slippage), overall, filter, spot_adjust, rollover_min_days, rollover_strike_mode: s.rollStrike, square_off: s.squareOff, legs };
 }
 
 const Seg = ({ value, onChange, options, cls2 = "" }) => (
@@ -205,7 +205,7 @@ const DEFAULT = {
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
   optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
   saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false,
-  rollOn: false, rollMinDays: 2,
+  rollOn: false, rollMinDays: 2, rollStrike: "Fresh",
   squareOff: "Partial",
   fixedDates: [],
   legs: [newLeg("Ce", "Sell")],
@@ -409,7 +409,8 @@ export default function App() {
               {s.rollOn && (<span className="sub-inline">
                 <span className="sub">roll if ≤</span>
                 <input type="number" value={s.rollMinDays} onChange={(e) => u({ rollMinDays: e.target.value })} />
-                <span className="sub">days to expiry</span>
+                <span className="sub">days to expiry · strike</span>
+                <Seg value={s.rollStrike} onChange={(v) => u({ rollStrike: v })} options={[["Fresh", "Fresh"], ["Fixed", "Fixed"]]} />
               </span>)}
             </div>
           </div>

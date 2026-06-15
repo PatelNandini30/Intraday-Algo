@@ -268,6 +268,7 @@ mod tests {
             spot_adjust: None,
             rollover_min_days: None,
             square_off: Default::default(),
+            rollover_strike_mode: Default::default(),
         }
     }
 
