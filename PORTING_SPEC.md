@@ -168,13 +168,15 @@ Rounding: P&L 2dp, %/MAE/MFE/liveDD 4dp internal, CAGR 2dp, CAR/MDD 4dp.
 ---
 
 ## PORT STATUS (update as features land)
-- [~] Strike selection: banker's-round ATM (grid interval) ✓, value-based ITM/OTM ✓, interval-snapped straddle/pct ✓, CLOSEST_PREMIUM CE-max/PE-min tie ✓; TODO: synthetic-future mode, buffer strike, spot-adjust-pre-strike, fixed/fresh on rollover
-- [ ] DTE trading-day semantics + expiry-cycle CSV model + next-expiry anchor
-- [ ] Filter segments + fixed-entry segment-chain (NOT one-per-date)
-- [ ] SL/target/trail/buffer/underlying exact triggers + fills
-- [ ] Re-entry modes (ASAP/REV/MOMENTUM/LAZY) + per-trigger budgets
-- [ ] Rollover (min-days, fixed/fresh, same-day chain, R-label)
-- [ ] Spot adjustment (cascade 8, NIFTY/Midcap earliest, original-exit)
-- [ ] Overall SL/target + square-off partial/complete
-- [ ] Calculations: P&L/%/NAV/DD/liveDD/MAE-MFE/summary exact
-- [ ] Tradesheet columns + canonical order
+- [x] Strike selection: banker's ATM, value-based ITM/OTM, straddle/pct snap, CLOSEST_PREMIUM tie, SyntheticFuture, buffer strike, strike-gap
+- [x] Next-expiry anchor (entry→current, exit→next)
+- [x] SL/target/trail + underlying basis + SL-with-buffer + breakeven
+- [x] Re-entry modes (ASAP / ASAP_REV / MOMENTUM / MOMENTUM_REV / LAZY) + separate SL vs target budgets
+- [x] Spot adjustment re-entry + cascade (×8); main-index breach. (Midcap earliest-wins: still TODO — needs separate midcap spot-adj config)
+- [x] Overall SL/target (points + premium% + underlying basis) + square-off PARTIAL/COMPLETE
+- [x] Calculations: points-only P&L, %/NAV/DD/liveDD prev-peak, MAE-MFE pairing, expectancy/CAGR/PF/RR exact
+- [x] Tradesheet columns (CE/PE/Spot P&L, Net MAE 1/2) + canonical order + outlier metrics
+- [~] DTE trading-day semantics: matches; expiry derived from data calendar (not Prev|Cur|Next CSV) — equivalent on clean data
+- [~] Fixed entry: one-trade-per-uploaded-date (matches UI). TODO: EOD date-RANGE segment + rollover chain variant
+- [ ] Rollover: per-trade min-days roll works; TODO multi-cycle same-day CHAIN + fixed/fresh-strike-across-rolls + R/R2 index labels
+- [ ] Midcap spot-adjustment earliest-wins (separate config); LAZY-leg nested distinct leg (currently same-leg fresh)
