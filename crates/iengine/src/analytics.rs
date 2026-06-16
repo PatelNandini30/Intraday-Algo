@@ -14,6 +14,9 @@ use crate::engine::TradeLegRow;
 #[derive(Debug, Clone)]
 pub struct TradeAnalytics {
     pub trade_id: u32,
+    /// Spot-adjust segment index (0 = original/whole trade). Together with
+    /// `trade_id` this identifies the NAV node the analytics belong to.
+    pub segment: u32,
     pub entry_date: NaiveDate,
     pub exit_date: NaiveDate,
     pub entry_minute: u16,
@@ -168,27 +171,36 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
         return Analysis::default();
     }
 
-    // Group legs by trade id, preserving deterministic order.
+    // Group legs by NAV node = (trade_id, spot-adjust segment). A normal trade
+    // has a single segment (0), so node == trade and results are unchanged. A
+    // spot-adjustment trade splits into one node per re-entry segment, each its
+    // own NAV step (legs sharing a segment are simultaneous and stay combined).
     use std::collections::BTreeMap;
-    let mut by_trade: BTreeMap<u32, Vec<&TradeLegRow>> = BTreeMap::new();
+    let mut by_node: BTreeMap<(u32, u32), Vec<&TradeLegRow>> = BTreeMap::new();
     for r in rows {
-        by_trade.entry(r.trade_id).or_default().push(r);
+        by_node.entry((r.trade_id, r.segment)).or_default().push(r);
     }
 
-    // Order trades by (first-leg entry date, trade id).
-    let mut order: Vec<u32> = by_trade.keys().copied().collect();
+    // Order nodes chronologically by (first-leg entry date, entry minute, trade,
+    // segment) so spot-adjust segments compound in execution order.
+    let mut order: Vec<(u32, u32)> = by_node.keys().copied().collect();
     order.sort_by(|a, b| {
-        let ea = by_trade[a][0].entry_date;
-        let eb = by_trade[b][0].entry_date;
-        ea.cmp(&eb).then(a.cmp(b))
+        let la = &by_node[a][0];
+        let lb = &by_node[b][0];
+        la.entry_date
+            .cmp(&lb.entry_date)
+            .then(la.entry_minute.cmp(&lb.entry_minute))
+            .then(a.0.cmp(&b.0))
+            .then(a.1.cmp(&b.1))
     });
 
     let mut trades: Vec<TradeAnalytics> = Vec::with_capacity(order.len());
     let mut prev_cum = 100.0f64;
     let mut prev_peak = 100.0f64;
 
-    for tid in order {
-        let legs = &by_trade[&tid];
+    for node in order {
+        let legs = &by_node[&node];
+        let tid = node.0;
         let entry_spot = legs[0].entry_spot_x100 as f64; // hundredths
         let mut net_points_x100 = 0i64;
         let mut ce_points_x100 = 0i64;
@@ -249,6 +261,7 @@ pub fn analyze(rows: &[TradeLegRow]) -> Analysis {
 
         trades.push(TradeAnalytics {
             trade_id: tid,
+            segment: node.1,
             entry_date: legs[0].entry_date,
             exit_date: legs.iter().map(|l| l.exit_date).max().unwrap(),
             entry_minute: legs[0].entry_minute,
@@ -419,6 +432,7 @@ mod tests {
             mfe_pct: mfe,
             exit_reason: ExitReason::Time,
             roll_count: 0,
+            segment: 0,
         }
     }
 

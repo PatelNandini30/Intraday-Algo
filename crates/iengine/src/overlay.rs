@@ -97,6 +97,10 @@ fn midcap_spot_cap(
 #[derive(Debug, Clone)]
 pub struct CombinedTrade {
     pub trade_id: u32,
+    /// Spot-adjustment segment index within the trade (0 = original entry,
+    /// 1,2,… = re-entries). Together with `trade_id` this is the NAV-node key
+    /// that joins a combined row back to its per-segment trade row.
+    pub segment: u32,
     pub entry_date: NaiveDate,
     pub exit_date: NaiveDate,
     pub nifty_pnl_pct: f64,
@@ -127,6 +131,11 @@ pub struct OverlaySummary {
 pub struct Overlay {
     pub trades: Vec<CombinedTrade>,
     pub summary: OverlaySummary,
+    /// Midcap index symbol (e.g. "NIFTYMIDCAP100"), for report labels.
+    pub midcap_symbol: String,
+    /// True if any midcap leg ran in Hypothetical (synthetic-future) mode;
+    /// drives the "Hypothetical Future" vs "Spot" label in the summary sheet.
+    pub midcap_mode_hypo: bool,
 }
 
 /// Compute the combined overlay. `midcap` is a DataStore whose spot is the
@@ -137,20 +146,26 @@ pub fn compute_overlay(
     midcap: &DataStore,
     cfg: &MidcapConfig,
 ) -> Overlay {
-    // Per-trade NIFTY aggregates from the leg rows.
-    let mut nmae: HashMap<u32, f64> = HashMap::new();
-    let mut nmfe: HashMap<u32, f64> = HashMap::new();
-    let mut entry_bar: HashMap<u32, u16> = HashMap::new();
-    let mut exit_bar: HashMap<u32, u16> = HashMap::new();
+    // Per-NAV-node NIFTY aggregates from the leg rows. Keyed by
+    // (trade_id, segment): a spot-adjustment re-entry shares its trade's
+    // trade_id but has its own segment, so it MUST use its own intraday
+    // entry/exit bars (not the first segment's). For non-spot-adjust trades
+    // there is a single segment (0) per trade, so this is identical to the
+    // old trade_id-only keying — parity-safe.
+    let mut nmae: HashMap<(u32, u32), f64> = HashMap::new();
+    let mut nmfe: HashMap<(u32, u32), f64> = HashMap::new();
+    let mut entry_bar: HashMap<(u32, u32), u16> = HashMap::new();
+    let mut exit_bar: HashMap<(u32, u32), u16> = HashMap::new();
     for r in rows {
-        *nmae.entry(r.trade_id).or_default() += r.mae_pct;
-        *nmfe.entry(r.trade_id).or_default() += r.mfe_pct;
+        let node = (r.trade_id, r.segment);
+        *nmae.entry(node).or_default() += r.mae_pct;
+        *nmfe.entry(node).or_default() += r.mfe_pct;
         // first leg sets the bars
         entry_bar
-            .entry(r.trade_id)
+            .entry(node)
             .or_insert(r.entry_minute.saturating_sub(SESSION_START_MIN));
         exit_bar
-            .entry(r.trade_id)
+            .entry(node)
             .or_insert(r.exit_minute.saturating_sub(SESSION_START_MIN));
     }
 
@@ -159,10 +174,11 @@ pub fn compute_overlay(
     let mut peak = 100.0f64;
 
     for t in &nifty.trades {
-        let eb = *entry_bar.get(&t.trade_id).unwrap_or(&0);
-        let xb = *exit_bar.get(&t.trade_id).unwrap_or(&(BARS_PER_DAY - 1));
-        let n_mae = *nmae.get(&t.trade_id).unwrap_or(&0.0);
-        let n_mfe = *nmfe.get(&t.trade_id).unwrap_or(&0.0);
+        let node = (t.trade_id, t.segment);
+        let eb = *entry_bar.get(&node).unwrap_or(&0);
+        let xb = *exit_bar.get(&node).unwrap_or(&(BARS_PER_DAY - 1));
+        let n_mae = *nmae.get(&node).unwrap_or(&0.0);
+        let n_mfe = *nmfe.get(&node).unwrap_or(&0.0);
 
         let entry_spot_x100 = midcap.day(t.entry_date).and_then(|s| s.spot_bar(eb)).map(|s| s[3] as i64);
         let entry_spot = entry_spot_x100.map(|v| v as f64 / 100.0);
@@ -260,7 +276,12 @@ pub fn compute_overlay(
         combined_max_dd_pct: out.iter().map(|c| c.combined_dd_pct).fold(0.0, f64::min),
         combined_live_dd_max: out.iter().map(|c| c.combined_live_dd).fold(0.0, f64::min),
     };
-    Overlay { trades: out, summary }
+    Overlay {
+        trades: out,
+        summary,
+        midcap_symbol: cfg.symbol.clone(),
+        midcap_mode_hypo: cfg.legs.iter().any(|l| l.mode == MidcapMode::Hypothetical),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -294,6 +315,7 @@ fn push_combined(
 
     out.push(CombinedTrade {
         trade_id: t.trade_id,
+        segment: t.segment,
         entry_date: t.entry_date,
         exit_date: t.exit_date,
         nifty_pnl_pct: t.pnl_pct,
@@ -331,6 +353,7 @@ mod tests {
             entry_minute: SS + eb, exit_minute: SS + xb, entry_spot_x100: spot_x100, exit_spot_x100: spot_x100,
             raw_entry_x100: 0, raw_exit_x100: 0, entry_x100: 0, exit_x100: 0,
             net_pnl_x100: net_x100, mae_pct: mae, mfe_pct: mfe, exit_reason: ExitReason::Time, roll_count: 0,
+            segment: 0,
         }
     }
 

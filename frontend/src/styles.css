@@ -80,8 +80,15 @@ select { cursor:pointer; }
 .sub-inline { display:inline-flex; gap:6px; align-items:center; margin-left:4px; }
 
 /* legs */
-.legs-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+.legs-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; gap:12px; }
 .legs-head h3 { margin:0; font-size:15px; font-weight:800; }
+
+/* Leg builder — AlgoTest-style draft row */
+.leg-builder { border:1px solid var(--line); background:linear-gradient(180deg, color-mix(in srgb, var(--violet) 7%, transparent), transparent), var(--card); }
+.lb-title { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+.lb-row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end; }
+.lb-row + .lb-row { margin-top:14px; }
+.lb-add { margin-left:auto; align-self:flex-end; }
 .leg-card { background:var(--card); border:1px solid var(--line); border-radius:16px; margin-bottom:12px; overflow:hidden;
   box-shadow:0 8px 24px rgba(0,0,0,.22); }
 .leg-card .lc-head { display:flex; align-items:center; justify-content:space-between; padding:10px 14px;
@@ -152,9 +159,15 @@ tbody tr:hover { background:var(--hover); }
   box-shadow:inset 0 -1px 0 var(--line); }
 .tradesheet td { text-align:center; padding:5px 9px; }
 .tradesheet td:nth-child(2), .tradesheet th:nth-child(2) { text-align:left; }
-.tradesheet tr.trade-top td { border-top:2px solid var(--violet); padding-top:7px; }
-.tradesheet tr.leg-sub td { color:var(--muted); border-bottom:1px solid var(--line-soft); }
-.tradesheet tr.band td { background:color-mix(in srgb, var(--violet) 5%, transparent); }
+/* New trade group: a quiet hairline + a small gradient accent only on the # cell,
+   so the separator no longer competes with the numbers. */
+.tradesheet tr.trade-top td { border-top:1px solid var(--line); padding-top:9px; }
+.tradesheet tr.trade-top td:first-child { position:relative; }
+.tradesheet tr.trade-top td:first-child::before {
+  content:""; position:absolute; left:2px; top:7px; bottom:5px; width:3px; border-radius:3px;
+  background:linear-gradient(180deg, var(--violet), var(--cyan)); opacity:.6; }
+.tradesheet tr.leg-sub td { color:var(--muted); border-bottom:0; }
+.tradesheet tr.band td { background:rgba(124,92,255,.03); }
 .tradesheet tr:hover td { background:var(--hover); }
 .tradesheet .dim { color:var(--dim); font-size:11px; }
 .opt-tag { display:inline-block; min-width:26px; padding:1px 6px; border-radius:6px; font-size:10px; font-weight:800; }

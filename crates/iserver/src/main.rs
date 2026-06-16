@@ -147,6 +147,7 @@ async fn run_backtest_ep(
                     "combined_live_dd_max": ov.summary.combined_live_dd_max,
                     "trades": ov.trades.iter().map(|c| serde_json::json!({
                         "trade_id": c.trade_id,
+                        "segment": c.segment,
                         "entry": c.entry_date.to_string(),
                         "exit": c.exit_date.to_string(),
                         "nifty_pnl_pct": c.nifty_pnl_pct,
@@ -245,11 +246,12 @@ fn reason_label(r: iengine::ExitReason) -> &'static str {
 
 fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: u32) -> Value {
     let s = &a.summary;
-    // Per-trade leg detail (strike / type / B-S / prices), keyed by trade id.
+    // Per-segment leg detail (strike / type / B-S / prices), keyed by NAV node
+    // = (trade_id, spot-adjust segment) so each segment maps to its own analytics.
     use std::collections::HashMap;
-    let mut legs_by_trade: HashMap<u32, Vec<Value>> = HashMap::new();
+    let mut legs_by_node: HashMap<(u32, u32), Vec<Value>> = HashMap::new();
     for row in rows {
-        legs_by_trade.entry(row.trade_id).or_default().push(json!({
+        legs_by_node.entry((row.trade_id, row.segment)).or_default().push(json!({
             "leg_id": row.leg_id,
             "roll_count": row.roll_count,
             "expiry": row.expiry.to_string(),
@@ -273,6 +275,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
         .map(|t| {
             json!({
                 "trade_id": t.trade_id,
+                "segment": t.segment,
                 "entry": t.entry_date.to_string(),
                 "exit": t.exit_date.to_string(),
                 "entry_time": hhmm(t.entry_minute),
@@ -289,7 +292,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
                 "net_mae1": t.net_mae1,
                 "net_mae2": t.net_mae2,
                 "live_dd": t.live_dd,
-                "legs": legs_by_trade.remove(&t.trade_id).unwrap_or_default(),
+                "legs": legs_by_node.remove(&(t.trade_id, t.segment)).unwrap_or_default(),
             })
         })
         .collect();
@@ -353,13 +356,22 @@ async fn optimize_ep(
             let rows: Vec<Value> = results
                 .iter()
                 .map(|r| {
+                    let s = &r.summary;
+                    let car_mdd_live =
+                        if s.live_dd_max != 0.0 { s.cagr / s.live_dd_max.abs() } else { 0.0 };
+                    let recovery =
+                        if s.max_dd_pct != 0.0 { s.total_pnl_pct / s.max_dd_pct.abs() } else { 0.0 };
                     json!({
                         "combo": r.label,
-                        "trades": r.summary.num_trades,
-                        "total_pnl_pct": r.summary.total_pnl_pct,
-                        "max_dd_pct": r.summary.max_dd_pct,
-                        "cagr": r.summary.cagr,
-                        "car_mdd": r.summary.car_mdd,
+                        "trades": s.num_trades,
+                        "total_pnl_pct": s.total_pnl_pct,
+                        "win_pct": s.win_pct,
+                        "max_dd_pct": s.max_dd_pct,
+                        "cagr": s.cagr,
+                        "car_mdd": s.car_mdd,
+                        "car_mdd_live": car_mdd_live,
+                        "live_dd_max": s.live_dd_max,
+                        "recovery_factor": recovery,
                     })
                 })
                 .collect();

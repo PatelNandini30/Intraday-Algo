@@ -101,6 +101,10 @@ pub struct TradeLegRow {
     pub exit_reason: ExitReason,
     /// Number of rollovers applied (Index label suffix: R, R2, …). 0 = no roll.
     pub roll_count: u32,
+    /// Spot-adjustment segment index within the trade: 0 = original entry,
+    /// 1,2,… = successive same-cycle re-entries. Each distinct segment is its
+    /// own NAV node in analytics (legs sharing a segment are simultaneous).
+    pub segment: u32,
 }
 
 /// Backtest output.
@@ -810,9 +814,51 @@ fn apply_square_off_complete(rows: &mut Vec<TradeLegRow>, store: &DataStore, str
                 r.exit_minute = idata::types::SESSION_START_MIN + cb;
                 r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
                 r.exit_reason = reason;
+                recompute_leg_mae_mfe(store, r);
             }
         }
     }
+}
+
+/// Recompute a leg's MAE/MFE over its CURRENT `[entry, exit]` window. Called after
+/// a truncation pass (square-off complete / spot-adjust / filter-end) moves a
+/// leg's exit earlier than the scheduled-expiry window it was first priced over.
+/// Without this the leg keeps the `max_high`/`min_low` from the original long
+/// window, whose extreme can sit AFTER the realised exit — inflating MAE/MFE.
+/// Mirrors the scan in `scan_exit` + the `compute_mae_mfe` formula exactly
+/// (entry bar excluded; new exit reason → SL adverse-cap correctly not applied).
+fn recompute_leg_mae_mfe(store: &DataStore, r: &mut TradeLegRow) {
+    let entry_bar = r.entry_minute - idata::types::SESSION_START_MIN;
+    let exit_bar = r.exit_minute - idata::types::SESSION_START_MIN;
+    let exp = to_days(r.expiry);
+    let days = store.trading().days();
+    let (i0, i1) = match (days.binary_search(&r.entry_date), days.binary_search(&r.exit_date)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return,
+    };
+    let (mut mh, mut ml) = (i64::MIN, i64::MAX);
+    for (di, day) in days.iter().enumerate().take(i1 + 1).skip(i0) {
+        let snap = match store.day(*day) {
+            Some(s) => s,
+            None => continue,
+        };
+        let start = if di == i0 { entry_bar + 1 } else { 0 };
+        let end = if di == i1 { exit_bar } else { BARS_PER_DAY - 1 };
+        for bar in start..=end {
+            if let Some(c) = snap.contract_bar(exp, r.strike_x100, r.opt, bar) {
+                mh = mh.max(c.high as i64);
+                ml = ml.min(c.low as i64);
+            }
+        }
+    }
+    if mh == i64::MIN {
+        mh = r.entry_x100;
+        ml = r.entry_x100;
+    }
+    let (mae, mfe) =
+        compute_mae_mfe(r.side, r.entry_x100, r.entry_spot_x100, mh, ml, r.exit_x100, r.exit_reason);
+    r.mae_pct = mae;
+    r.mfe_pct = mfe;
 }
 
 fn truncate_to_cap(rows: &mut [TradeLegRow], cap: (NaiveDate, u16), store: &DataStore, strat: &Strategy) {
@@ -839,6 +885,7 @@ fn truncate_to_cap(rows: &mut [TradeLegRow], cap: (NaiveDate, u16), store: &Data
                 r.exit_minute = idata::types::SESSION_START_MIN + cb;
                 r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
                 r.exit_reason = ExitReason::SpotAdjust;
+                recompute_leg_mae_mfe(store, r);
             }
         }
     }
@@ -870,6 +917,7 @@ fn clamp_rows_to_filter_end(rows: &mut [TradeLegRow], day: NaiveDate, store: &Da
                 r.exit_date = day;
                 r.exit_spot_x100 = snap.spot_bar(cb).map(|s| s[3] as i64).unwrap_or(r.exit_spot_x100);
                 r.exit_reason = ExitReason::FilterEnd;
+                recompute_leg_mae_mfe(store, r);
             }
         }
     }
@@ -1285,7 +1333,14 @@ fn price_trade(
                                 }
                             }
                             let mut seg = match price_legs_segment(store, strat, cycle, trade_id, sd, sb) {
-                                Some(s) if !s.is_empty() => s,
+                                Some(mut s) if !s.is_empty() => {
+                                    // Tag this re-entry as its own NAV-node segment.
+                                    let seg_idx = depth + 1;
+                                    for r in s.iter_mut() {
+                                        r.segment = seg_idx;
+                                    }
+                                    s
+                                }
                                 // Data gap at this minute (no priceable contract): skip to
                                 // the next available minute and retry, so the position is
                                 // carried to the boundary instead of leaving a hole. A
@@ -1757,6 +1812,7 @@ fn price_one(
         mfe_pct,
         exit_reason: outcome.reason,
         roll_count,
+        segment: 0,
     })
 }
 
@@ -1897,6 +1953,7 @@ fn price_underlying_leg(
         mfe_pct,
         exit_reason: ExitReason::Time,
         roll_count: 0,
+        segment: 0,
     })
 }
 
@@ -2117,6 +2174,7 @@ fn price_trade_overall(
             mfe_pct,
             exit_reason: reason,
             roll_count: 0,
+            segment: 0,
         });
     }
     Some(rows)

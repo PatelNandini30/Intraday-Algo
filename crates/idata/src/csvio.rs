@@ -32,6 +32,13 @@ fn col_idx(headers: &csv::StringRecord, name: &str) -> Option<usize> {
         .position(|h| h.trim().eq_ignore_ascii_case(name))
 }
 
+/// Resolve a column by any of several accepted header names (first match wins).
+/// Tolerates source-format drift, e.g. Breezeapi cleaned CSVs name the volume
+/// column "Contracts" and the padding column "PaddingFlag" (no space).
+fn col_idx_any(headers: &csv::StringRecord, names: &[&str]) -> Option<usize> {
+    names.iter().find_map(|n| col_idx(headers, n))
+}
+
 /// Column positions resolved from the header (tolerant of column-order drift).
 struct Cols {
     date: usize,
@@ -53,8 +60,9 @@ impl Cols {
             high: col_idx(h, "High").ok_or_else(|| anyhow::anyhow!("missing High column"))?,
             low: col_idx(h, "Low").ok_or_else(|| anyhow::anyhow!("missing Low column"))?,
             close: col_idx(h, "Close").ok_or_else(|| anyhow::anyhow!("missing Close column"))?,
-            volume: col_idx(h, "Volume").ok_or_else(|| anyhow::anyhow!("missing Volume column"))?,
-            padding: col_idx(h, "Padding Flag"),
+            volume: col_idx_any(h, &["Volume", "Contracts"])
+                .ok_or_else(|| anyhow::anyhow!("missing Volume column"))?,
+            padding: col_idx_any(h, &["Padding Flag", "PaddingFlag"]),
         })
     }
 }

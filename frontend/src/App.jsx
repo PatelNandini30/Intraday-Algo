@@ -30,7 +30,7 @@ const STRIKE_TYPES = (() => {
 })();
 
 const newLeg = (opt = "Ce", side = "Sell") => ({
-  side, lots: 1, opt, expiry: "Weekly",
+  segment: "Options", side, lots: 1, opt, expiry: "Weekly",
   criteria: "strike_type", strikeType: "ATM",
   premium: 50, lower: 30, upper: 100, mult: 0.5, dir: 1, pct: 2,
   slOn: false, slBasis: "Pct", slVal: 30,
@@ -42,6 +42,7 @@ const newLeg = (opt = "Ce", side = "Sell") => ({
   reTgtOn: false, reTgtCount: 1, reTgtMode: "Asap",
   lazyOpt: "Pe", lazySide: "Buy", lazyStrike: "ATM",
   strikeGap: 0, bufOn: false, bufPct: 0,
+  ulHypo: false, ulCost: 1.0,
 });
 
 const strikeTypeJSON = (t) => {
@@ -73,6 +74,9 @@ function buildStrategy(s) {
   const entry = { days_before_expiry: Number(s.entryDte), minute_of_day: toMin(s.entryTime) };
   const exit = { days_before_expiry: Number(s.exitDte), minute_of_day: toMin(s.exitTime) };
   const legs = s.legs.map((l) => ({
+    segment: l.segment || "Options",
+    ul_hypothetical: (l.segment && l.segment !== "Options") ? !!l.ulHypo : false,
+    ul_cost: (l.segment && l.segment !== "Options" && l.ulHypo) ? Number(l.ulCost) || 0 : 0,
     opt_type: l.opt, side: l.side, lots: Number(l.lots), expiry: l.expiry, strike: buildStrike(l), entry, exit,
     stop: {
       sl: l.slOn ? { basis: l.slBasis, value: Number(l.slVal) } : null,
@@ -133,6 +137,142 @@ const Basis = ({ v, on, pts = true, ul = false }) => (
 );
 const RE_MODES = [["Asap", "ASAP"], ["AsapRev", "ASAP Reverse"], ["Momentum", "Momentum"], ["MomentumRev", "Momentum Rev"], ["Lazy", "Lazy"]];
 
+// ── Optimizer schema (mirrors AlgoTest strategyParamSchema.js) ───────────────
+const _r = (min, max, step) => ({ kind: "range", min, max, step });
+const _e = (values) => ({ kind: "enum", values });
+const _STRIKE_TYPES = ["ATM", ...Array.from({ length: 10 }, (_, i) => `ITM${i + 1}`), ...Array.from({ length: 10 }, (_, i) => `OTM${i + 1}`)];
+const OPT_SCHEMA = [
+  { group: "Per-Leg — Risk", forLeg: true, items: [
+    { param: "leg_sl", label: "Stop Loss value", unit: "% / pts", ..._r(10, 100, 10) },
+    { param: "leg_target", label: "Target Profit value", unit: "% / pts", ..._r(20, 200, 20) },
+    { param: "leg_sl_buffer", label: "SL-with-Buffer value", unit: "%", ..._r(10, 60, 10) },
+    { param: "leg_sl_buffer_pct", label: "SL-with-Buffer buffer %", unit: "%", ..._r(1, 10, 1) },
+    { param: "leg_trail_trigger", label: "Trail SL — Trigger", unit: "%", ..._r(5, 50, 5) },
+    { param: "leg_trail_move", label: "Trail SL — Move", unit: "%", ..._r(1, 20, 2) },
+  ] },
+  { group: "Per-Leg — Strike", forLeg: true, items: [
+    { param: "leg_strike_pct", label: "Strike offset (pct_of_atm value)", unit: "%", ..._r(-5, 5, 0.5) },
+    { param: "leg_strike_type", label: "Strike type (enum)", ..._e(_STRIKE_TYPES) },
+    { param: "leg_expiry", label: "Expiry window", ..._e(["WEEKLY", "NEXT_WEEKLY", "MONTHLY", "NEXT_MONTHLY"]) },
+  ] },
+  { group: "Global — Entry / Exit", forLeg: false, items: [
+    { param: "entry_dte", label: "Entry DTE", unit: "days", ..._r(0, 10, 1) },
+    { param: "exit_dte", label: "Exit DTE", unit: "days", ..._r(0, 10, 1) },
+    { param: "min_days", label: "Min days to entry", unit: "days", ..._r(0, 5, 1) },
+  ] },
+  { group: "Global — Risk", forLeg: false, items: [
+    { param: "overall_sl", label: "Overall SL value", unit: "% / pts", ..._r(1, 10, 1) },
+    { param: "overall_target", label: "Overall Target value", unit: "% / pts", ..._r(1, 20, 1) },
+    { param: "slippage", label: "Slippage %", unit: "%", ..._r(0, 0.5, 0.05) },
+  ] },
+  { group: "Global — Spot Adjustment", forLeg: false, items: [
+    { param: "spot_adjust_pct", label: "Spot Adjustment %", unit: "%", ..._r(0.5, 5, 0.5) },
+    { param: "spot_adjust_dir", label: "Spot Adjustment direction", ..._e(["rise", "fall", "both"]) },
+  ] },
+  { group: "Global — Buffer Strike", forLeg: false, items: [
+    { param: "buffer_strike", label: "Buffer strike value", unit: "% / pts", ..._r(0.5, 5, 0.5) },
+  ] },
+];
+const OPT_OBJECTIVES = [
+  ["TotalPnlPct", "Net P&L (Sum %)"], ["Cagr", "CAGR (Options)"], ["CarMdd", "CAR / MDD Booked"],
+  ["CarMddLive", "CAR / MDD Live"], ["MaxDdPct", "Max DD % (least)"],
+  ["RecoveryFactor", "Recovery Factor"], ["WinPct", "Win %"],
+];
+
+// Resolve [Leg N] placeholders → flat list of params keyed by `param` (global)
+// or `param@leg` (per-leg).
+function expandOptSchema(nLegs) {
+  const out = [];
+  for (const grp of OPT_SCHEMA) {
+    if (!grp.forLeg) {
+      for (const it of grp.items) out.push({ ...it, leg: null, key: it.param, group: grp.group });
+      continue;
+    }
+    for (let i = 0; i < nLegs; i++) {
+      for (const it of grp.items) {
+        out.push({ ...it, leg: i, key: `${it.param}@${i}`, label: `${it.label} (Leg ${i + 1})`, group: grp.group });
+      }
+    }
+  }
+  return out;
+}
+function expandRange(min, max, step) {
+  min = Number(min); max = Number(max); step = Number(step);
+  if (isNaN(min) || isNaN(max)) return [];
+  if (!(step > 0) || max < min) return isNaN(min) ? [] : [min];
+  const n = Math.floor((max - min) / step + 1e-9) + 1;
+  const out = [];
+  for (let i = 0; i < n && i < 10000; i++) out.push(+(min + i * step).toFixed(6));
+  return out;
+}
+// Number of values a ticked param contributes.
+function optValueCount(item, cfg) {
+  if (item.kind === "enum") return (cfg.values || []).length;
+  return expandRange(cfg.min, cfg.max, cfg.step).length;
+}
+
+const optInput = { border: "1px solid var(--line)", borderRadius: 4, background: "var(--card-solid)", color: "var(--text)" };
+function RangeNum({ label, value, onChange }) {
+  return (
+    <label style={{ flex: 1, fontSize: 10, color: "var(--muted)", display: "flex", flexDirection: "column", gap: 2 }}>{label}
+      <input type="number" value={value} onChange={(e) => onChange(e.target.value)} style={{ width: "100%", padding: 4, fontSize: 12, ...optInput }} />
+    </label>
+  );
+}
+function EnumChips({ options, selected, onChange }) {
+  const toggle = (o) => onChange(selected.includes(o) ? selected.filter((x) => x !== o) : [...selected, o]);
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+      {options.map((o) => (
+        <button key={o} type="button" onClick={() => toggle(o)}
+          style={{ padding: "2px 7px", borderRadius: 6, fontSize: 11, cursor: "pointer", border: "1px solid var(--violet)", background: selected.includes(o) ? "var(--violet)" : "transparent", color: selected.includes(o) ? "#fff" : "var(--violet)" }}>{o}</button>
+      ))}
+    </div>
+  );
+}
+const OptSection = ({ title, children }) => (
+  <div style={{ marginBottom: 14 }}>
+    <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 6 }}>{title}</div>
+    {children}
+  </div>
+);
+const OptStat = ({ label, value }) => (
+  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, padding: "3px 0" }}>
+    <span style={{ color: "var(--muted)" }}>{label}</span><b style={{ fontFamily: "var(--mono)" }}>{value}</b>
+  </div>
+);
+const RadioRow = ({ value, current, onChange, label, hint }) => (
+  <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer", padding: "3px 0" }}>
+    <input type="radio" checked={current === value} onChange={() => onChange(value)} style={{ marginTop: 3 }} />
+    <span><div style={{ fontSize: 12, fontWeight: 600 }}>{label}</div><div style={{ fontSize: 10, color: "var(--muted)" }}>{hint}</div></span>
+  </label>
+);
+function OptParamRow({ item, cfg, onToggle, set }) {
+  const on = !!cfg.on;
+  return (
+    <div style={{ padding: "6px 0", borderBottom: "1px solid var(--line-soft)", opacity: on ? 1 : 0.6 }}>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+        <input type="checkbox" checked={on} onChange={onToggle} />
+        <span style={{ fontSize: 12, fontWeight: 500 }}>{item.label}</span>
+        {item.unit && <span style={{ fontSize: 10, opacity: 0.5 }}>({item.unit})</span>}
+        {on && <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--violet)", fontFamily: "var(--mono)" }}>{optValueCount(item, cfg)} values</span>}
+      </label>
+      {on && item.kind === "range" && (
+        <div style={{ display: "flex", gap: 6, marginTop: 6, marginLeft: 24 }}>
+          <RangeNum label="min" value={cfg.min} onChange={(v) => set({ min: v })} />
+          <RangeNum label="max" value={cfg.max} onChange={(v) => set({ max: v })} />
+          <RangeNum label="step" value={cfg.step} onChange={(v) => set({ step: v })} />
+        </div>
+      )}
+      {on && item.kind === "enum" && (
+        <div style={{ marginTop: 6, marginLeft: 24 }}>
+          <EnumChips options={item.values} selected={cfg.values || []} onChange={(arr) => set({ values: arr })} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StrikeCriteria({ leg, u }) {
   return (
     <div className="row" style={{ alignItems: "center", gap: 8 }}>
@@ -166,23 +306,62 @@ function StrikeCriteria({ leg, u }) {
   );
 }
 
+// AlgoTest-style leg builder: configure a draft leg, then "+ ADD LEG" appends it.
+function LegBuilder({ draft, set, onAdd, count }) {
+  const seg = draft.segment || "Options";
+  const isOpt = seg === "Options";
+  return (
+    <div className="card leg-builder">
+      <div className="lb-title"><span className="section-heading" style={{ margin: 0 }}>Leg Builder</span><span className="sub">{count}/12 legs</span></div>
+      <div className="lb-row">
+        <div className="fld"><span className="field-label">Select segments</span>
+          <Seg value={seg} onChange={(v) => set({ segment: v })} options={[["Options", "Options"], ["Futures", "Futures"]]} />
+        </div>
+        <div className="fld"><span className="field-label">Total Lot</span><input type="number" min="1" value={draft.lots} onChange={(e) => set({ lots: e.target.value })} style={{ width: 66 }} /></div>
+        <div className="fld"><span className="field-label">Position</span><Seg cls2="bs" value={draft.side} onChange={(v) => set({ side: v })} options={[["Buy", "BUY"], ["Sell", "SELL"]]} /></div>
+        {isOpt && <div className="fld"><span className="field-label">Option Type</span><Seg value={draft.opt} onChange={(v) => set({ opt: v })} options={[["Ce", "Call"], ["Pe", "Put"]]} /></div>}
+        <div className="fld"><span className="field-label">Expiry</span>
+          <select value={draft.expiry} onChange={(e) => set({ expiry: e.target.value })}>{EXPIRIES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>
+        </div>
+      </div>
+      <div className="lb-row">
+        {isOpt ? (<>
+          <div className="fld"><span className="field-label">Strike Criteria</span><StrikeCriteria leg={draft} u={set} /></div>
+          <div className="fld"><span className="field-label">Strike Gap</span>
+            <select value={draft.strikeGap} onChange={(e) => set({ strikeGap: Number(e.target.value) })} style={{ width: 90 }}>{STRIKE_GAPS.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>
+          </div>
+        </>) : (<>
+          <Toggle on={!!draft.ulHypo} set={(v) => set({ ulHypo: v })} label="Hypothetical (rollover cost)" />
+          {draft.ulHypo && <div className="fld"><span className="field-label">Cost %/mo</span><input type="number" step="0.1" value={draft.ulCost} onChange={(e) => set({ ulCost: e.target.value })} style={{ width: 80 }} /></div>}
+          <span className="sub">priced from {seg === "Futures" ? "index futures" : "NIFTYMIDCAP100"}</span>
+        </>)}
+        <button className="add lb-add" onClick={onAdd} disabled={count >= 12}><Plus size={15} /> ADD LEG</button>
+      </div>
+    </div>
+  );
+}
+
 function LegCard({ leg, idx, set, remove }) {
   const u = (p) => set(idx, p);
+  const seg = leg.segment || "Options";
+  const isOpt = seg === "Options";
   return (
     <div className="leg-card">
       <div className="lc-head">
-        <span className="leg-badge"><span className="n">{idx + 1}</span>{leg.side.toUpperCase()} {leg.opt === "Ce" ? "CALL" : "PUT"} · {leg.expiry}</span>
+        <span className="leg-badge"><span className="n">{idx + 1}</span>{leg.side.toUpperCase()} {isOpt ? (leg.opt === "Ce" ? "CALL" : "PUT") : seg.toUpperCase()} · {leg.expiry}</span>
         <button className="rm" onClick={() => remove(idx)}><Trash2 size={14} /></button>
       </div>
       <div className="lc-body">
         <div className="lc-row">
           <Seg cls2="bs" value={leg.side} onChange={(v) => u({ side: v })} options={[["Buy", "BUY"], ["Sell", "SELL"]]} />
           <div className="fld"><span className="field-label">Lots</span><input type="number" min="1" value={leg.lots} onChange={(e) => u({ lots: e.target.value })} style={{ width: 60 }} /></div>
-          <div className="fld"><span className="field-label">Option</span><Seg value={leg.opt} onChange={(v) => u({ opt: v })} options={[["Ce", "Call"], ["Pe", "Put"]]} /></div>
+          {isOpt && <div className="fld"><span className="field-label">Option</span><Seg value={leg.opt} onChange={(v) => u({ opt: v })} options={[["Ce", "Call"], ["Pe", "Put"]]} /></div>}
           <div className="fld"><span className="field-label">Expiry</span>
             <select value={leg.expiry} onChange={(e) => u({ expiry: e.target.value })}>{EXPIRIES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>
           </div>
-          <div className="fld"><span className="field-label">Strike Criteria</span><StrikeCriteria leg={leg} u={u} /></div>
+          {isOpt
+            ? <div className="fld"><span className="field-label">Strike Criteria</span><StrikeCriteria leg={leg} u={u} /></div>
+            : (<><Toggle on={!!leg.ulHypo} set={(v) => u({ ulHypo: v })} label="Hypothetical" />{leg.ulHypo && <div className="fld"><span className="field-label">Cost %/mo</span><input type="number" step="0.1" value={leg.ulCost} onChange={(e) => u({ ulCost: e.target.value })} style={{ width: 80 }} /></div>}<span className="sub">priced from {seg === "Futures" ? "index futures" : "NIFTYMIDCAP100"}</span></>)}
         </div>
         <div className="lc-adv">
           <div className="lc-advrow">
@@ -232,13 +411,15 @@ const DEFAULT = {
   weekdays: [{ n: 1, label: "Mon", on: true }, { n: 2, label: "Tue", on: true }, { n: 3, label: "Wed", on: true }, { n: 4, label: "Thu", on: true }, { n: 5, label: "Fri", on: true }],
   ovSlOn: false, ovTgtOn: false, ovBasis: "PremiumPct", ovSlVal: 30, ovTgtVal: 50,
   mcOn: false, mcSymbol: "NIFTYMIDCAP100", mcMode: "hypothetical", mcPos: "Sell", mcCost: 1.0,
-  optEntryDte: "1,2", optExitDte: "", optSlPct: "25,50", optTargetPct: "", optObjective: "TotalPnlPct",
+  optObjective: "TotalPnlPct", optMethod: "exhaustive", optSampleN: 200, optSeed: 42,
+  optCfg: { entry_dte: { on: true, min: 1, max: 5, step: 1 } },
   saOn: false, saDir: "Both", saBasis: "Pct", saVal: 1, saReentry: false, saMaxRe: "unlimited",
   msaOn: false, msaDir: "Both", msaBasis: "Pct", msaVal: 1,
   rollOn: false, rollStrike: "Fresh",
   squareOff: "Partial",
   fixedDates: [],
   fixedRanges: [],
+  draft: newLeg("Ce", "Sell"),
   legs: [newLeg("Ce", "Sell")],
 };
 
@@ -275,6 +456,8 @@ export default function App() {
   }, [dteMax]);
   const setLeg = (i, p) => setS((x) => ({ ...x, legs: x.legs.map((l, j) => (j === i ? { ...l, ...p } : l)) }));
   const addLeg = () => setS((x) => ({ ...x, legs: [...x.legs, newLeg()] }));
+  const setDraft = (p) => setS((x) => ({ ...x, draft: { ...x.draft, ...p } }));
+  const addDraftLeg = () => setS((x) => (x.legs.length >= 12 ? x : { ...x, legs: [...x.legs, { ...x.draft }] }));
   const rmLeg = (i) => setS((x) => ({ ...x, legs: x.legs.filter((_, j) => j !== i) }));
   const toggleDay = (n) => setS((x) => ({ ...x, weekdays: x.weekdays.map((d) => (d.n === n ? { ...d, on: !d.on } : d)) }));
   function onFixedCsv(e) {
@@ -341,13 +524,55 @@ export default function App() {
     } catch (e) { setErr(String(e.message || e)); }
   }
 
+  // Optimizer per-parameter config, keyed by the schema item's `key`.
+  const optItems = expandOptSchema(s.legs.length);
+  const optGroups = (() => {
+    const out = [], m = {};
+    for (const it of optItems) {
+      if (!m[it.group]) { m[it.group] = []; out.push([it.group, m[it.group]]); }
+      m[it.group].push(it);
+    }
+    return out;
+  })();
+  const optDefault = (item) => (item.kind === "enum"
+    ? { on: false, values: [] }
+    : { on: false, min: item.min, max: item.max, step: item.step });
+  const optCfgOf = (item) => ({ ...optDefault(item), ...(s.optCfg[item.key] || {}) });
+  const optToggle = (item) => {
+    const cur = s.optCfg[item.key];
+    const next = { ...optDefault(item), ...cur, on: !(cur?.on) };
+    u({ optCfg: { ...s.optCfg, [item.key]: next } });
+  };
+  const optSetItem = (item, patch) => {
+    const cur = { ...optDefault(item), ...(s.optCfg[item.key] || {}) };
+    u({ optCfg: { ...s.optCfg, [item.key]: { ...cur, ...patch } } });
+  };
+
+  // Collect the enabled axes into the backend `axes` list.
+  function optAxes() {
+    const axes = [];
+    for (const item of optItems) {
+      const c = s.optCfg[item.key];
+      if (!c?.on) continue;
+      if (item.kind === "enum") {
+        if (c.values?.length) axes.push({ param: item.param, ...(item.leg != null ? { leg: item.leg } : {}), strs: c.values });
+      } else {
+        const nums = expandRange(c.min, c.max, c.step);
+        if (nums.length) axes.push({ param: item.param, ...(item.leg != null ? { leg: item.leg } : {}), nums });
+      }
+    }
+    return axes;
+  }
+  function optGridCount(axes) {
+    return axes.reduce((n, a) => n * (a.nums ? a.nums.length : a.strs.length), 1);
+  }
+
   function buildOptimSpec() {
-    const spec = {
-      base: buildStrategy(s), from: s.fromDate, to: s.toDate,
-      entry_dte: parseNums(s.optEntryDte), exit_dte: parseNums(s.optExitDte),
-      sl_pct: parseNums(s.optSlPct), target_pct: parseNums(s.optTargetPct),
-      objective: s.optObjective,
-    };
+    const axes = optAxes();
+    const method = s.optMethod === "exhaustive"
+      ? { kind: "exhaustive" }
+      : { kind: s.optMethod, sample_n: Number(s.optSampleN) || 100, seed: Number(s.optSeed) || 0 };
+    const spec = { base: buildStrategy(s), from: s.fromDate, to: s.toDate, axes, method, objective: s.optObjective };
     if (s.mcOn) spec.midcap = { symbol: s.mcSymbol, legs: [{ mode: s.mcMode === "hypothetical" ? "Hypothetical" : "Spot", position: s.mcPos, cost_pct_per_month: Number(s.mcCost) }] };
     return spec;
   }
@@ -508,20 +733,29 @@ export default function App() {
             <div className="section-heading">NIFTY + Midcap Overlay</div>
             <div className="lc-advrow">
               <Toggle on={s.mcOn} set={(v) => u({ mcOn: v })} label="Enable overlay" />
-              {s.mcOn && (<span className="sub-inline">
-                <Seg value={s.mcMode} onChange={(v) => u({ mcMode: v })} options={[["spot", "Spot"], ["hypothetical", "Hypothetical"]]} />
-                <Seg value={s.mcPos} onChange={(v) => u({ mcPos: v })} options={[["Sell", "SELL"], ["Buy", "BUY"]]} />
-                <input type="number" step="0.1" value={s.mcCost} onChange={(e) => u({ mcCost: e.target.value })} title="cost %/mo" />
+              {s.mcOn && (<span className="sub-inline" style={{ alignItems: "flex-end" }}>
+                <div className="fld"><span className="field-label">Mode</span>
+                  <Seg value={s.mcMode} onChange={(v) => u({ mcMode: v })} options={[["spot", "Spot"], ["hypothetical", "Hypothetical"]]} />
+                </div>
+                <div className="fld"><span className="field-label">Position</span>
+                  <Seg value={s.mcPos} onChange={(v) => u({ mcPos: v })} options={[["Sell", "SELL"], ["Buy", "BUY"]]} />
+                </div>
+                {s.mcMode === "hypothetical" && (
+                  <div className="fld"><span className="field-label">Cost %/mo</span>
+                    <input type="number" step="0.1" value={s.mcCost} onChange={(e) => u({ mcCost: e.target.value })} style={{ width: 90 }} />
+                  </div>
+                )}
               </span>)}
             </div>
           </div>
         </div>
 
-        {/* RIGHT: legs */}
+        {/* RIGHT: leg builder + legs */}
         <div>
+          <LegBuilder draft={s.draft} set={setDraft} onAdd={addDraftLeg} count={s.legs.length} />
           <div className="legs-head">
             <h3>Legs ({s.legs.length}/12)</h3>
-            <button className="add" onClick={addLeg} disabled={s.legs.length >= 12}><Plus size={14} /> Add Leg</button>
+            {s.legs.length === 0 && <span className="sub">Configure a leg above and press <b>Add Leg</b></span>}
           </div>
           {s.legs.map((l, i) => <LegCard key={i} leg={l} idx={i} set={setLeg} remove={rmLeg} />)}
         </div>
@@ -535,29 +769,76 @@ export default function App() {
 
       {optOpen && (
         <div className="modal-bg" onClick={() => setOptOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3><Sliders size={16} /> Optimizer</h3>
-              <button className="rm" onClick={() => setOptOpen(false)}><X size={16} /></button>
-            </div>
-            <p className="sub" style={{ margin: "0 0 14px" }}>Sweep parameters over the current strategy. Comma-separated lists; empty = keep the base value. {(() => { const n = Math.max(1, parseNums(s.optEntryDte).length || 1) * Math.max(1, parseNums(s.optExitDte).length || 1) * Math.max(1, parseNums(s.optSlPct).length || 1) * Math.max(1, parseNums(s.optTargetPct).length || 1); return `${n} combos`; })()}</p>
-            <div className="opt-grid">
-              <div className="fld"><span className="field-label">Entry DTE list</span><input value={s.optEntryDte} onChange={(e) => u({ optEntryDte: e.target.value })} placeholder="1,2,3" /></div>
-              <div className="fld"><span className="field-label">Exit DTE list</span><input value={s.optExitDte} onChange={(e) => u({ optExitDte: e.target.value })} placeholder="0,1" /></div>
-              <div className="fld"><span className="field-label">Stop-loss % list</span><input value={s.optSlPct} onChange={(e) => u({ optSlPct: e.target.value })} placeholder="25,50,75" /></div>
-              <div className="fld"><span className="field-label">Target % list</span><input value={s.optTargetPct} onChange={(e) => u({ optTargetPct: e.target.value })} placeholder="40,60" /></div>
-              <div className="fld"><span className="field-label">Objective (rank by)</span>
-                <select value={s.optObjective} onChange={(e) => u({ optObjective: e.target.value })}>
-                  <option value="TotalPnlPct">Total P&L %</option><option value="Cagr">CAGR</option><option value="CarMdd">CAR / MDD</option>
-                </select>
+          <div onClick={(e) => e.stopPropagation()} style={{ width: "min(980px, 96vw)", maxHeight: "92vh", background: "var(--card-solid)", color: "var(--text)", borderRadius: 12, boxShadow: "0 24px 80px rgba(0,0,0,0.45)", display: "flex", flexDirection: "column", overflow: "hidden", border: "1px solid var(--line)" }}>
+            {/* Header */}
+            <div style={{ padding: "14px 20px", borderBottom: "1px solid var(--line)", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--bg2)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <Sliders size={18} color="var(--violet)" />
+                <h3 style={{ fontSize: 16, fontWeight: 600, margin: 0 }}>Optimize Strategy</h3>
+                <span style={{ fontFamily: "var(--mono)", fontSize: 10, color: "var(--muted)", marginLeft: 6 }}>AlgoTest-style parameter sweep</span>
               </div>
+              <button className="rm" onClick={() => setOptOpen(false)}><X size={18} /></button>
             </div>
-            <div className="modal-foot">
-              <span className="sub">{optStatus}</span>
-              <span style={{ display: "flex", gap: 10 }}>
-                <button className="opt-open" onClick={downloadOptimZip} disabled={optBusy}><Download size={15} /> Download ZIP</button>
-                <button className="run-btn" onClick={runOptimize} disabled={optBusy}><Play size={15} /> {optBusy ? "Optimizing…" : "Run Optimization"}</button>
-              </span>
+            {/* Body — two panes */}
+            <div style={{ display: "flex", minHeight: 0, flex: 1 }}>
+              {/* Left: parameter picker */}
+              <div style={{ width: "54%", borderRight: "1px solid var(--line)", overflowY: "auto", padding: 16 }}>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
+                  Tick parameters to include in the sweep. Per-leg rows follow your strategy's legs; your typed values are kept when unchecked.
+                </div>
+                {optGroups.map(([g, items]) => (
+                  <div key={g} style={{ marginBottom: 18 }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--muted)", marginBottom: 6 }}>{g}</div>
+                    {items.map((item) => (
+                      <OptParamRow key={item.key} item={item} cfg={optCfgOf(item)} onToggle={() => optToggle(item)} set={(p) => optSetItem(item, p)} />
+                    ))}
+                  </div>
+                ))}
+              </div>
+              {/* Right: configuration */}
+              <div style={{ flex: 1, padding: 16, display: "flex", flexDirection: "column", overflowY: "auto" }}>
+                <OptSection title="Search Method">
+                  <RadioRow value="exhaustive" current={s.optMethod} onChange={(v) => u({ optMethod: v })} label="Exhaustive grid" hint="Try every combination. Best for ≤ 100k combos." />
+                  <RadioRow value="random" current={s.optMethod} onChange={(v) => u({ optMethod: v })} label="Random sampling" hint="Uniformly sample N from the grid. Seeded → reproducible." />
+                  <RadioRow value="smart" current={s.optMethod} onChange={(v) => u({ optMethod: v })} label="Smart (guided)" hint="Seeded guided sample — pragmatic stand-in for CMA-ES." />
+                  {s.optMethod !== "exhaustive" && (
+                    <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center" }}>
+                      <label style={{ fontSize: 11 }}>Sample N</label>
+                      <input type="number" min={1} value={s.optSampleN} onChange={(e) => u({ optSampleN: e.target.value })} style={{ width: 80, padding: 4, fontSize: 12, ...optInput }} />
+                      <label style={{ fontSize: 11, marginLeft: 8 }}>Seed</label>
+                      <input type="number" value={s.optSeed} onChange={(e) => u({ optSeed: e.target.value })} style={{ width: 80, padding: 4, fontSize: 12, ...optInput }} />
+                    </div>
+                  )}
+                </OptSection>
+
+                <OptSection title="Ranking Objective">
+                  <select value={s.optObjective} onChange={(e) => u({ optObjective: e.target.value })} style={{ width: "100%", padding: 6, fontSize: 12, ...optInput }}>
+                    {OPT_OBJECTIVES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+                  </select>
+                </OptSection>
+
+                <OptSection title="Plan">
+                  {(() => {
+                    const axes = optAxes();
+                    const grid = optGridCount(axes);
+                    const planned = s.optMethod === "exhaustive" ? grid : Math.min(grid, Number(s.optSampleN) || 0);
+                    const est = Math.round(planned * 0.2);
+                    return (<>
+                      <OptStat label="Selected params" value={axes.length} />
+                      <OptStat label="Grid size" value={grid.toLocaleString()} />
+                      <OptStat label="Planned runs" value={planned.toLocaleString()} />
+                      <OptStat label="Est. runtime" value={est < 60 ? `${est}s` : `${Math.round(est / 60)} min`} />
+                    </>);
+                  })()}
+                </OptSection>
+
+                <div style={{ marginTop: "auto" }} />
+                {optStatus && <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8 }}>{optStatus}</div>}
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button className="opt-open" onClick={downloadOptimZip} disabled={optBusy} style={{ flex: 1, justifyContent: "center" }}><Download size={15} /> Download ZIP</button>
+                  <button className="run-btn" onClick={runOptimize} disabled={optBusy} style={{ flex: 1, justifyContent: "center" }}><Play size={15} /> {optBusy ? "Optimizing…" : "Launch Optimization"}</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -652,10 +933,11 @@ export default function App() {
                   <th>Entry</th><th>Exit</th><th>MAE %</th><th>MFE %</th><th>Reason</th>
                   <th>P&L %</th><th>Net P&L (pts)</th><th>Cumulative</th><th>% DD</th><th>Live DD</th>
                 </tr></thead>
-                <tbody>{res.trades.map((t) => {
+                <tbody>{res.trades.map((t, ti) => {
                   const legs = t.legs && t.legs.length ? t.legs : [{}];
+                  const seg = t.segment || 0;
                   return legs.map((lg, li) => (
-                    <tr key={t.trade_id + "-" + li} className={(li === 0 ? "trade-top " : "leg-sub ") + (t.trade_id % 2 ? "band" : "")}>
+                    <tr key={t.trade_id + "." + seg + "-" + li} className={(li === 0 ? "trade-top " : "leg-sub ") + (ti % 2 ? "band" : "")}>
                       <td>{li === 0 ? t.trade_id : ""}</td>
                       <td>{li === 0 ? t.entry : ""}</td>
                       <td>{li === 0 ? t.entry_time : ""}</td>
@@ -710,9 +992,9 @@ export default function App() {
             )}
             {tab === "optimizer" && combos && (
               <table>
-                <thead><tr><th>#</th><th>Combo</th><th>Trades</th><th>Total P&L %</th><th>Max DD %</th><th>CAGR %</th><th>CAR/MDD</th></tr></thead>
+                <thead><tr><th>#</th><th>Combo</th><th>Trades</th><th>Total P&L %</th><th>Win %</th><th>Max DD %</th><th>CAGR %</th><th>CAR/MDD</th><th>CAR/MDD Live</th><th>Live DD %</th><th>Recovery</th></tr></thead>
                 <tbody>{combos.map((c, i) => (
-                  <tr key={i}><td>{i + 1}</td><td>{c.combo}</td><td>{c.trades}</td><td className={cls(c.total_pnl_pct)}>{num(c.total_pnl_pct)}%</td><td className="neg">{num(c.max_dd_pct)}%</td><td className={cls(c.cagr)}>{num(c.cagr)}%</td><td>{num(c.car_mdd)}</td></tr>
+                  <tr key={i}><td>{i + 1}</td><td>{c.combo}</td><td>{c.trades}</td><td className={cls(c.total_pnl_pct)}>{num(c.total_pnl_pct)}%</td><td>{num(c.win_pct)}%</td><td className="neg">{num(c.max_dd_pct)}%</td><td className={cls(c.cagr)}>{num(c.cagr)}%</td><td>{num(c.car_mdd)}</td><td>{num(c.car_mdd_live)}</td><td className="neg">{num(c.live_dd_max)}%</td><td>{num(c.recovery_factor)}</td></tr>
                 ))}</tbody>
               </table>
             )}
