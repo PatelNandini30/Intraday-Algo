@@ -70,6 +70,10 @@ enum Cmd {
         /// Fallback options dir (union; supplies 06FEB25 etc.).
         #[arg(long)]
         fallback_dir: Option<String>,
+        /// Additional options dirs unioned in after primary+fallback (e.g. a
+        /// pre-2023 GlobalDataFeed source), lowest priority, repeatable.
+        #[arg(long)]
+        extra_dir: Vec<String>,
         /// Real spot/index CSV.
         #[arg(long)]
         spot_file: Option<String>,
@@ -150,6 +154,7 @@ fn main() -> anyhow::Result<()> {
             data_dir,
             options_dir,
             fallback_dir,
+            extra_dir,
             spot_file,
             force,
         } => {
@@ -178,7 +183,10 @@ fn main() -> anyhow::Result<()> {
                 from: from_d,
                 to: to_d,
                 data_dir: PathBuf::from(&data_dir),
-                options_dirs: vec![primary, fallback],
+                options_dirs: std::iter::once(primary)
+                    .chain(std::iter::once(fallback))
+                    .chain(extra_dir.into_iter().map(PathBuf::from))
+                    .collect(),
                 spot_file: spot,
                 minute_count: idata::BARS_PER_DAY,
                 force,
@@ -276,9 +284,11 @@ fn main() -> anyhow::Result<()> {
                 match &overlay {
                     Some((ov, _, _)) => ireport::write_workbook_overlay(
                         std::path::Path::new(&path), &strat.symbol, &res.rows, &a, ov,
+                        &strat.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default(),
+                        &res.skips,
                     )?,
                     None => ireport::write_workbook(
-                        std::path::Path::new(&path), &strat.symbol, &res.rows, &a,
+                        std::path::Path::new(&path), &strat.symbol, &res.rows, &a, &res.skips,
                     )?,
                 }
                 println!("wrote workbook: {path}");
@@ -308,7 +318,11 @@ fn main() -> anyhow::Result<()> {
             let text = std::fs::read_to_string(&spec)?;
             let ospec: ioptim::OptimSpec = serde_json::from_str(&text)?;
             let store = idata::DataStore::open(std::path::Path::new(&data_dir), &ospec.base.symbol)?;
-            let aux = iengine::AuxStores::open(std::path::Path::new(&data_dir), &ospec.base);
+            let mut aux = iengine::AuxStores::open(std::path::Path::new(&data_dir), &ospec.base);
+            // Cross-index Midcap spot adjustment (own pct/direction) on each combo.
+            if let Some(m) = &ospec.midcap {
+                aux = aux.with_midcap_spot_adjust(std::path::Path::new(&data_dir), &m.symbol, m.spot_adjust);
+            }
             let n_combos = ioptim::expand(&ospec).len();
             println!("optimizing {} combos for {}…", n_combos, ospec.base.symbol);
             // Open the Midcap overlay store if the spec configures one.

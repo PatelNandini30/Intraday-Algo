@@ -349,11 +349,12 @@ mod tests {
     fn leg_row(tid: u32, net_x100: i64, spot_x100: i64, mae: f64, mfe: f64, day: NaiveDate, eb: u16, xb: u16) -> TradeLegRow {
         TradeLegRow {
             trade_id: tid, leg_id: 1, entry_date: day, exit_date: day, expiry: day,
-            opt: OptType::Ce, side: PosSide::Sell, strike_x100: 0, qty: 75,
+            opt: OptType::Ce, side: PosSide::Sell, strike_x100: 0, qty: 75, lots: 1,
             entry_minute: SS + eb, exit_minute: SS + xb, entry_spot_x100: spot_x100, exit_spot_x100: spot_x100,
             raw_entry_x100: 0, raw_exit_x100: 0, entry_x100: 0, exit_x100: 0,
             net_pnl_x100: net_x100, mae_pct: mae, mfe_pct: mfe, exit_reason: ExitReason::Time, roll_count: 0,
             segment: 0,
+            strike_shift: None,
         }
     }
 

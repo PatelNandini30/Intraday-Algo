@@ -10,7 +10,7 @@
 use anyhow::Result;
 use rust_xlsxwriter::Workbook;
 
-use iengine::{Analysis, ExitReason, Overlay, TradeLegRow};
+use iengine::{Analysis, ExitReason, Overlay, SkipInfo, TradeLegRow};
 
 mod algotest;
 
@@ -23,17 +23,24 @@ pub(crate) fn reason_str(r: ExitReason) -> &'static str {
         ExitReason::OverallSl => "OVERALL SL",
         ExitReason::OverallTarget => "OVERALL TGT",
         ExitReason::SpotAdjust => "SPOT ADJ",
+        ExitReason::MidcapSpotAdjust => "MIDCAP SPOT ADJ",
         ExitReason::CompleteStopLoss => "COMPLETE SL",
         ExitReason::CompleteTarget => "COMPLETE TGT",
         ExitReason::FilterEnd => "FILTER END",
+        ExitReason::RangeEnd => "RANGE END",
         ExitReason::Rollover => "ROLLOVER",
     }
 }
 
 /// NIFTY-only workbook (Trade Sheet + Summary) as in-memory .xlsx bytes.
-pub fn workbook_bytes(symbol: &str, rows: &[TradeLegRow], analysis: &Analysis) -> Result<Vec<u8>> {
+pub fn workbook_bytes(
+    symbol: &str,
+    rows: &[TradeLegRow],
+    analysis: &Analysis,
+    skips: &[SkipInfo],
+) -> Result<Vec<u8>> {
     let mut wb = Workbook::new();
-    algotest::write_nifty_workbook(&mut wb, symbol, rows, analysis)?;
+    algotest::write_nifty_workbook(&mut wb, symbol, rows, analysis, skips)?;
     Ok(wb.save_to_buffer()?)
 }
 
@@ -43,9 +50,11 @@ pub fn workbook_bytes_overlay(
     rows: &[TradeLegRow],
     analysis: &Analysis,
     overlay: &Overlay,
+    segments: &[(chrono::NaiveDate, chrono::NaiveDate)],
+    skips: &[SkipInfo],
 ) -> Result<Vec<u8>> {
     let mut wb = Workbook::new();
-    algotest::write_overlay_workbook(&mut wb, symbol, rows, analysis, overlay)?;
+    algotest::write_overlay_workbook(&mut wb, symbol, rows, analysis, overlay, segments, skips)?;
     Ok(wb.save_to_buffer()?)
 }
 
@@ -55,9 +64,10 @@ pub fn write_workbook(
     symbol: &str,
     rows: &[TradeLegRow],
     analysis: &Analysis,
+    skips: &[SkipInfo],
 ) -> Result<()> {
     let mut wb = Workbook::new();
-    algotest::write_nifty_workbook(&mut wb, symbol, rows, analysis)?;
+    algotest::write_nifty_workbook(&mut wb, symbol, rows, analysis, skips)?;
     wb.save(path)?;
     Ok(())
 }
@@ -69,9 +79,11 @@ pub fn write_workbook_overlay(
     rows: &[TradeLegRow],
     analysis: &Analysis,
     overlay: &Overlay,
+    segments: &[(chrono::NaiveDate, chrono::NaiveDate)],
+    skips: &[SkipInfo],
 ) -> Result<()> {
     let mut wb = Workbook::new();
-    algotest::write_overlay_workbook(&mut wb, symbol, rows, analysis, overlay)?;
+    algotest::write_overlay_workbook(&mut wb, symbol, rows, analysis, overlay, segments, skips)?;
     wb.save(path)?;
     Ok(())
 }
@@ -84,7 +96,7 @@ mod tests {
     fn builds_nonempty_workbook() {
         // Empty analysis still produces a valid workbook.
         let a = Analysis::default();
-        let bytes = workbook_bytes("NIFTY", &[], &a).unwrap();
+        let bytes = workbook_bytes("NIFTY", &[], &a, &[]).unwrap();
         // xlsx is a zip → starts with "PK".
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[0..2], b"PK");

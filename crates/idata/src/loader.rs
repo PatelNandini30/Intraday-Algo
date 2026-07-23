@@ -51,12 +51,20 @@ impl Lru {
 }
 
 /// Read-only access to one symbol's intraday store.
+/// Expiry-date offsets (days) tried when matching an intraday-calendar expiry to
+/// the EOD daily table, which may label a holiday-shifted contract by its nominal
+/// date. Exact first; ±3 covers holiday shifts without reaching adjacent weeklies.
+const DAILY_EXP_OFFSETS: [i32; 7] = [0, 1, -1, 2, -2, 3, -3];
+
 pub struct DataStore {
     symbol: String,
     snap_dir: PathBuf,
     trading: TradingCalendar,
     expiries: ExpiryCalendar,
     lru: Mutex<Lru>,
+    /// Daily settlement-close fallback (mmap) for strike-days absent from the
+    /// minute snapshots; `None` when `<symbol>/daily_close.idx` is missing.
+    daily_close: Option<crate::daily_close::DailyCloseIndex>,
 }
 
 impl DataStore {
@@ -101,6 +109,9 @@ impl DataStore {
             ExpiryCalendar::default()
         };
 
+        let daily_close =
+            crate::daily_close::DailyCloseIndex::open(&symbol_dir.join("daily_close.idx"));
+
         Ok(DataStore {
             symbol: symbol.to_string(),
             snap_dir,
@@ -112,7 +123,45 @@ impl DataStore {
                 bytes: 0,
                 cap: cap_bytes,
             }),
+            daily_close,
         })
+    }
+
+    /// Authoritative daily settlement close (×100) for a strike-day that the
+    /// minute snapshots don't cover (deep/illiquid strike that never ticked).
+    /// `None` when there's no fallback index or no matching row.
+    pub fn daily_close(
+        &self,
+        date: NaiveDate,
+        exp_days: i32,
+        strike_x100: i64,
+        opt: crate::types::OptType,
+    ) -> Option<i64> {
+        let idx = self.daily_close.as_ref()?;
+        let dd = to_days(date);
+        // The intraday calendar labels a holiday-shifted contract by its ACTUAL
+        // last trading day (e.g. 28-Jun) while the EOD daily table may store it
+        // under the nominal date (29-Jun). Tolerate a few days so the same
+        // contract still matches across the two conventions.
+        DAILY_EXP_OFFSETS
+            .iter()
+            .find_map(|&off| idx.get(dd, exp_days + off, strike_x100, opt.as_u8()))
+    }
+
+    /// Strike nearest `spot_x100` listed in the daily grid for (date, exp, opt) —
+    /// resolves ATM when the intraday grid is empty (newly-shifted contract).
+    pub fn daily_nearest_strike(
+        &self,
+        date: NaiveDate,
+        exp_days: i32,
+        spot_x100: i64,
+        opt: crate::types::OptType,
+    ) -> Option<i64> {
+        let idx = self.daily_close.as_ref()?;
+        let dd = to_days(date);
+        DAILY_EXP_OFFSETS
+            .iter()
+            .find_map(|&off| idx.nearest_strike(dd, exp_days + off, spot_x100, opt.as_u8()))
     }
 
     pub fn symbol(&self) -> &str {

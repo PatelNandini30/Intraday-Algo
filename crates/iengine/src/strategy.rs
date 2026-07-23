@@ -43,6 +43,10 @@ pub enum StrikeMode {
     AtmStraddlePremPct(f64),
     /// Strike with the minimum |CE − PE| premium difference (synthetic future).
     SyntheticFuture,
+    /// Strike whose |Black-Scholes delta| is closest to `target` (0..1). The
+    /// sign of delta is implied by the leg's opt_type (CE positive, PE negative),
+    /// so only the magnitude target is configured.
+    Delta { target: f64 },
 }
 
 /// Entry/exit timing: days-before-expiry + a clock minute-of-day.
@@ -111,6 +115,20 @@ pub struct SlBuffer {
 pub struct BreakevenSpec {
     pub basis: StopBasis,
     pub trigger: f64,
+}
+
+/// Wait & Trade (EOD/AlgoTest): instead of entering at the scheduled entry
+/// minute, resolve the strike at that minute, then wait until that strike's
+/// premium moves by `value` from the scheduled-minute reference before filling.
+/// `rise=true` waits for an upward move, `rise=false` for a downward move.
+/// `basis` = `Pct` (percent of the reference premium) or `Points` (absolute
+/// premium points). If the move never occurs before the leg's exit, the leg is
+/// not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WaitTrade {
+    pub basis: StopBasis,
+    pub value: f64,
+    pub rise: bool,
 }
 
 /// Per-leg exit rules. All optional; when none are set the leg exits only at the
@@ -242,6 +260,10 @@ pub struct Leg {
     /// by `pct%`, CE rounded UP (ceil), PE rounded DOWN (floor) to the grid.
     #[serde(default)]
     pub strike_buffer: Option<StrikeBuffer>,
+    /// Optional Wait & Trade: delay entry until the resolved strike's premium
+    /// moves by the configured amount from the scheduled-minute reference.
+    #[serde(default)]
+    pub wait_trade: Option<WaitTrade>,
 }
 
 /// Strike buffer: after the base strike is resolved, shift by `pct` percent and
@@ -371,6 +393,22 @@ impl Default for SquareOff {
     }
 }
 
+/// Trade type (AlgoTest): Intraday enters and exits the same trading day; BTST
+/// enters today and exits the next trading day; Positional holds across days,
+/// scheduled by DTE (the historical default). Positional is the default so
+/// existing payloads keep their exact behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TradeType {
+    Intraday,
+    Btst,
+    Positional,
+}
+impl Default for TradeType {
+    fn default() -> Self {
+        TradeType::Positional
+    }
+}
+
 /// A full strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Strategy {
@@ -404,4 +442,39 @@ pub struct Strategy {
     /// = E_k+1). Repeats for every consecutive expiry pair across the range.
     #[serde(default)]
     pub rollover_reentry: bool,
+    /// Trade type: Intraday / BTST / Positional (default). Intraday and BTST use
+    /// a daily cadence (one trade per eligible trading day) and ignore DTE-based
+    /// rollover; Positional keeps the DTE-scheduled behaviour.
+    #[serde(default)]
+    pub trade_type: TradeType,
+    /// BTST "delayed restart" exit minute-of-day: exit the overnight leg at this
+    /// minute on the next trading day (AlgoTest's 09:16 default) instead of the
+    /// leg's configured exit minute. `None` = use the leg's exit minute.
+    #[serde(default)]
+    pub btst_restart_min: Option<u16>,
+    /// Risk-free rate (annualised, e.g. 0.065) for Black-Scholes delta strike
+    /// selection. `None` = default 0.065.
+    #[serde(default)]
+    pub risk_free_rate: Option<f64>,
+    /// Dividend yield (annualised) for Black-Scholes delta. `None` = default 0.0.
+    #[serde(default)]
+    pub dividend_yield: Option<f64>,
+    /// Synchronized weekly roll for mixed weekly+monthly strategies: every leg
+    /// enters/exits on the WEEKLY boundary (one trade per week), but each leg
+    /// holds its OWN tenor's contract — weekly legs the current weekly, monthly
+    /// legs a monthly contract resolved relative to the weekly exit. Off (default)
+    /// keeps the standard per-leg DTE schedule byte-identical.
+    #[serde(default)]
+    pub sync_weekly_roll: bool,
+    /// In a synchronized weekly roll, what a MONTHLY leg does during the monthly's
+    /// own expiry week: `true` (default) = Shift — pre-roll to the next month's
+    /// contract (nearest monthly strictly AFTER the weekly exit); `false` =
+    /// Continue — keep the current month's contract (nearest monthly ON OR AFTER
+    /// the weekly exit), letting it expire with the weekly that week.
+    #[serde(default = "default_true")]
+    pub monthly_expiry_shift: bool,
+}
+
+fn default_true() -> bool {
+    true
 }

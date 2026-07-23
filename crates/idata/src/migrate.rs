@@ -362,6 +362,22 @@ pub fn run_migration(cfg: &MigrateConfig) -> anyhow::Result<MigrateReport> {
     let _ = std::fs::remove_dir(&shard_dir);
 
     // ---- expiries.json (stable idx by date) ----
+    // A partial-range migrate must not clobber expiries discovered by earlier
+    // runs outside [from, to] — union with whatever's already on disk before
+    // writing back (a plain overwrite here previously wiped out-of-range
+    // history on every incremental/--force re-run).
+    let exp_path = symbol_dir.join("expiries.json");
+    if let Ok(existing) = std::fs::read(&exp_path) {
+        if let Ok(old_map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&existing) {
+            for v in old_map.values() {
+                if let Some(s) = v.as_str() {
+                    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                        all_expiries.insert(to_days(d));
+                    }
+                }
+            }
+        }
+    }
     report.expiries = all_expiries.iter().map(|d| from_days(*d)).collect();
     let map: serde_json::Map<String, serde_json::Value> = report
         .expiries
@@ -369,7 +385,6 @@ pub fn run_migration(cfg: &MigrateConfig) -> anyhow::Result<MigrateReport> {
         .enumerate()
         .map(|(i, d)| (i.to_string(), serde_json::Value::String(d.format("%Y-%m-%d").to_string())))
         .collect();
-    let exp_path = symbol_dir.join("expiries.json");
     std::fs::write(&exp_path, serde_json::to_vec_pretty(&map)?)?;
 
     tracing::info!(

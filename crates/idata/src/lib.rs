@@ -17,6 +17,7 @@ pub mod manifest;
 // Data-store modules.
 pub mod snapshot;
 pub mod parquet_store;
+pub mod daily_close;
 pub mod loader;
 pub mod migrate;
 

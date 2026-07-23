@@ -9,6 +9,7 @@
 //! Build-out order tracked in PLAN phases 2–4.
 
 pub mod analytics;
+pub mod bs;
 pub mod engine;
 pub mod overlay;
 pub mod strategy;
@@ -16,12 +17,13 @@ pub mod strategy;
 pub use analytics::{analyze, patches, Analysis, Patch, PatchTrade, Summary, TradeAnalytics};
 pub use overlay::{compute_overlay, CombinedTrade, MidcapConfig, MidcapLeg, MidcapMode, Overlay};
 pub use engine::{
-    run_backtest, run_backtest_aux, run_intraday, AuxStores, BacktestResult, ExitReason, TradeLegRow,
+    run_backtest, run_backtest_aux, run_intraday, AuxStores, BacktestResult, ExitReason, SkipInfo,
+    TradeLegRow,
 };
 pub use strategy::{
     EntryFilter, ExpiryType, Leg, OverallBasis, OverallLevel, OverallStop, ReEntry, Segment,
     SlBuffer, SpotAdjust, SpotDir, StopBasis, StopLevel, StopSpec, Strategy, StrikeBuffer,
-    StrikeMode, TimingSpec, TrailSpec,
+    StrikeMode, TimingSpec, TradeType, TrailSpec, WaitTrade,
 };
 
 /// Engine ABI marker.

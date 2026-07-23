@@ -1,22 +1,31 @@
-/target
-**/*.rs.bk
-Cargo.lock.bak
+# Rust
+/target/
+**/target/
+Cargo.lock
+*.rs.bk
 
-# frontend
-/frontend/node_modules
-/frontend/dist
+# Node / frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+*.log
 
-# local data / artifacts (never commit market data)
-/data
-*.its2
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Data / caches (big, regenerable)
 *.parquet
-*.xlsx
-*.zip
-*.sqlite
-*.sqlite-*
+*.arrow
+*.feather
+data/
+cache/
 
-# editor
-.vscode/
-.idea/
-*.swp
+# OS / editor
 .DS_Store
+.idea/
+.vscode/

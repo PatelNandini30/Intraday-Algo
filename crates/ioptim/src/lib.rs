@@ -557,9 +557,10 @@ pub fn run_to_zip(
             let bytes = match (&spec.midcap, midcap_store) {
                 (Some(cfg), Some(ms)) => {
                     let ov = iengine::compute_overlay(&a, &res.rows, ms, cfg);
-                    ireport::workbook_bytes_overlay(&strat.symbol, &res.rows, &a, &ov).ok()?
+                    let segs = strat.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default();
+                    ireport::workbook_bytes_overlay(&strat.symbol, &res.rows, &a, &ov, &segs, &res.skips).ok()?
                 }
-                _ => ireport::workbook_bytes(&strat.symbol, &res.rows, &a).ok()?,
+                _ => ireport::workbook_bytes(&strat.symbol, &res.rows, &a, &res.skips).ok()?,
             };
             Some((combo_label(c), a.summary, bytes))
         })

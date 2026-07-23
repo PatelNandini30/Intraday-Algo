@@ -15,6 +15,27 @@ GATE_MB="${INTRADAY_GATE_MB:-3000}"
 API_PORT="${INTRADAY_PORT:-8200}"
 UI_PORT="${UI_PORT:-4200}"
 
+# Free a TCP port: kill whatever process is currently listening on it.
+free_port() {
+  local port="$1" pids
+  # Try lsof first, fall back to fuser; both are no-ops if nothing is listening.
+  if command -v lsof >/dev/null 2>&1; then
+    pids="$(lsof -ti tcp:"$port" 2>/dev/null || true)"
+  elif command -v fuser >/dev/null 2>&1; then
+    pids="$(fuser "$port"/tcp 2>/dev/null || true)"
+  fi
+  if [ -n "${pids:-}" ]; then
+    echo "==> port $port busy (pids: $pids) — killing"
+    kill $pids 2>/dev/null || true
+    sleep 1
+    kill -9 $pids 2>/dev/null || true   # force-kill any survivors
+  fi
+}
+
+echo "==> freeing ports $API_PORT and $UI_PORT if busy…"
+free_port "$API_PORT"
+free_port "$UI_PORT"
+
 echo "==> building release (this is slow the first time)…"
 cargo build --release --manifest-path "$ROOT/Cargo.toml"
 

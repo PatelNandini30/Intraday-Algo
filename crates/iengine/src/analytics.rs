@@ -419,6 +419,7 @@ mod tests {
             side,
             strike_x100: 0,
             qty: 75,
+            lots: 1,
             entry_minute: 0,
             exit_minute: 0,
             entry_spot_x100: spot_x100,
@@ -433,6 +434,7 @@ mod tests {
             exit_reason: ExitReason::Time,
             roll_count: 0,
             segment: 0,
+            strike_shift: None,
         }
     }
 

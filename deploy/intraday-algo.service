@@ -1,0 +1,19 @@
+[Unit]
+Description=intraday-algo API + UI (Rust, port 8200)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aff34
+WorkingDirectory=/home/aff34/Downloads/intraday-algo
+Environment=INTRADAY_DATA_DIR=/data/intraday
+Environment=INTRADAY_PORT=8200
+Environment=INTRADAY_GATE_MB=3000
+Environment=RUST_LOG=info
+ExecStart=/home/aff34/Downloads/intraday-algo/target/release/iserver
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

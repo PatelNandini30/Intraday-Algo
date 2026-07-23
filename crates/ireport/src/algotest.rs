@@ -11,7 +11,7 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook, Worksheet};
 
-use iengine::{Analysis, Overlay, TradeLegRow};
+use iengine::{Analysis, Overlay, SkipInfo, TradeLegRow};
 
 // ── Palette (matches excel_builder.py C object) ──────────────────────────────
 const NAVY: Color = Color::RGB(0x1F3864);
@@ -325,13 +325,16 @@ pub fn write_overlay_workbook(
     rows: &[TradeLegRow],
     analysis: &Analysis,
     overlay: &Overlay,
+    segments: &[(NaiveDate, NaiveDate)],
+    skips: &[SkipInfo],
 ) -> Result<()> {
     let aggs = build_aggs(rows, analysis, overlay);
     let has_ce = rows.iter().any(|r| matches!(r.opt, idata::OptType::Ce));
     let has_pe = rows.iter().any(|r| matches!(r.opt, idata::OptType::Pe));
     write_trade_sheet(wb, rows, &aggs, true, has_ce, has_pe)?;
     write_summary_sheet(wb, symbol, &aggs, Some(overlay), true, has_ce, has_pe)?;
-    write_patch_wise_sheet(wb, &aggs, has_ce, has_pe)?;
+    write_patch_wise_sheet(wb, &aggs, has_ce, has_pe, segments)?;
+    write_skips_sheet(wb, skips)?;
     Ok(())
 }
 
@@ -342,12 +345,83 @@ pub fn write_nifty_workbook(
     symbol: &str,
     rows: &[TradeLegRow],
     analysis: &Analysis,
+    skips: &[SkipInfo],
 ) -> Result<()> {
     let aggs = build_aggs_nifty(rows, analysis);
     let has_ce = rows.iter().any(|r| matches!(r.opt, idata::OptType::Ce));
     let has_pe = rows.iter().any(|r| matches!(r.opt, idata::OptType::Pe));
     write_trade_sheet(wb, rows, &aggs, false, has_ce, has_pe)?;
     write_summary_sheet(wb, symbol, &aggs, None, false, has_ce, has_pe)?;
+    write_skips_sheet(wb, skips)?;
+    Ok(())
+}
+
+// ── Sheet: Skips ─────────────────────────────────────────────────────────────
+
+/// A "Skips" sheet: one row per trade that was NOT taken, with the date it would
+/// have entered and the reason a leg couldn't be priced (no minute liquidity, no
+/// data, wait&trade unmet, …). Always written so a gap in the tradesheet is
+/// explained rather than silent; shows an all-clear note when nothing skipped.
+fn write_skips_sheet(wb: &mut Workbook, skips: &[SkipInfo]) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Skips")?;
+    ws.set_column_width(0, 8.0)?;
+    ws.set_column_width(1, 16.0)?;
+    ws.set_column_width(2, 92.0)?;
+
+    let title = Format::new()
+        .set_bold()
+        .set_font_color(WHITE)
+        .set_background_color(NAVY)
+        .set_font_name(FONT)
+        .set_align(FormatAlign::VerticalCenter);
+    ws.merge_range(0, 0, 0, 2, "Skipped Trades — entries that could not be taken", &title)?;
+    ws.set_row_height(0, 22.0)?;
+
+    let hdr = Format::new()
+        .set_bold()
+        .set_font_color(WHITE)
+        .set_background_color(HEADER)
+        .set_font_name(FONT)
+        .set_border(FormatBorder::Thin)
+        .set_border_color(BORDER)
+        .set_align(FormatAlign::Center);
+    for (c, name) in ["Trade #", "Entry Date", "Reason not taken"].iter().enumerate() {
+        ws.write_string_with_format(1, c as u16, *name, &hdr)?;
+    }
+
+    if skips.is_empty() {
+        let ok = Format::new()
+            .set_font_color(GREEN_TX)
+            .set_background_color(GREEN_BG)
+            .set_font_name(FONT)
+            .set_border(FormatBorder::Thin)
+            .set_border_color(BORDER);
+        ws.merge_range(
+            2,
+            0,
+            2,
+            2,
+            "No trades were skipped — every scheduled entry filled from real minute data.",
+            &ok,
+        )?;
+        return Ok(());
+    }
+
+    let num = bordered().set_font_name(FONT).set_align(FormatAlign::Center);
+    let date_f = bordered()
+        .set_font_name(FONT)
+        .set_align(FormatAlign::Center)
+        .set_num_format("dd/mm/yyyy");
+    let reason_f = bordered().set_font_name(FONT).set_font_color(RED_TX);
+    let mut r = 2u32;
+    for s in skips {
+        let bg = if r % 2 == 0 { WHITE } else { ALT_ROW };
+        ws.write_number_with_format(r, 0, s.trade_id as f64, &num.clone().set_background_color(bg))?;
+        ws.write_with_format(r, 1, &to_xdt(s.entry_date)?, &date_f.clone().set_background_color(bg))?;
+        ws.write_string_with_format(r, 2, &s.reason, &reason_f.clone().set_background_color(bg))?;
+        r += 1;
+    }
     Ok(())
 }
 
@@ -1510,22 +1584,50 @@ fn build_chain(patch: &[&Agg], drive: impl Fn(&Agg) -> f64, mae: impl Fn(&Agg) -
     }
 }
 
-fn write_patch_wise_sheet(wb: &mut Workbook, aggs: &[Agg], has_ce: bool, has_pe: bool) -> Result<()> {
+fn write_patch_wise_sheet(wb: &mut Workbook, aggs: &[Agg], has_ce: bool, has_pe: bool, segments: &[(NaiveDate, NaiveDate)]) -> Result<()> {
     let ws = wb.add_worksheet();
     ws.set_name("Patch wise")?;
     ws.set_freeze_panes(4, 0)?;
 
-    // Split into patches on a 30-day gap between prev exit and next entry.
-    const GAP: i64 = 30;
+    // Patches from the uploaded filter's segment START dates (mirrors EOD
+    // excel_builder.py:717-742): a new patch begins (equity resets to 100) when a
+    // trade's entry reaches the next segment start. Each trade is assigned the
+    // index of the LAST start <= its entry; boundary is the NEXT start (not the
+    // segment end), so a spot-adj cascade that re-enters past a window's end stays
+    // in that patch. Falls back to a 30-day gap split only when no segments exist
+    // (so contiguous patches — end = next start — no longer collapse into one).
+    let mut seg_starts: Vec<NaiveDate> = segments.iter().map(|(s, _)| *s).collect();
+    seg_starts.sort();
     let mut patches: Vec<Vec<&Agg>> = Vec::new();
-    let mut last_exit: Option<NaiveDate> = None;
-    for a in aggs {
-        let gap = last_exit.map(|le| (a.entry_date - le).num_days()).unwrap_or(0);
-        if patches.is_empty() || gap > GAP {
-            patches.push(Vec::new());
+    if !seg_starts.is_empty() {
+        let mut cur_idx: i64 = -2;
+        for a in aggs {
+            let mut i: i64 = 0;
+            for (j, sm) in seg_starts.iter().enumerate() {
+                if *sm <= a.entry_date {
+                    i = j as i64;
+                } else {
+                    break;
+                }
+            }
+            if i != cur_idx {
+                patches.push(Vec::new());
+                cur_idx = i;
+            }
+            patches.last_mut().unwrap().push(a);
         }
-        patches.last_mut().unwrap().push(a);
-        last_exit = Some(a.exit_date);
+    } else {
+        // Fallback: split on a 30-day gap between prev exit and next entry.
+        const GAP: i64 = 30;
+        let mut last_exit: Option<NaiveDate> = None;
+        for a in aggs {
+            let gap = last_exit.map(|le| (a.entry_date - le).num_days()).unwrap_or(0);
+            if patches.is_empty() || gap > GAP {
+                patches.push(Vec::new());
+            }
+            patches.last_mut().unwrap().push(a);
+            last_exit = Some(a.exit_date);
+        }
     }
     if patches.is_empty() {
         return Ok(());
@@ -1719,10 +1821,10 @@ fn pcell() -> Format {
 }
 
 fn pval(ws: &mut Worksheet, r: u32, c: u16, v: f64, fmt: Option<&str>) -> Result<()> {
-    let mut f = pcell();
-    if let Some(nf) = fmt {
-        f = f.set_num_format(nf);
-    }
+    // Display-only 2-decimal default ("0.00"); an explicit fmt (e.g. the "%" cells)
+    // overrides it. The full-precision f64 is still stored, so clicking a cell or
+    // referencing it in a formula sees the exact value — only the rendering rounds.
+    let f = pcell().set_num_format(fmt.unwrap_or("0.00"));
     ws.write_number_with_format(r, c, v, &f)?;
     Ok(())
 }

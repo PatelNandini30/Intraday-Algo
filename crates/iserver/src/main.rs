@@ -117,10 +117,15 @@ async fn run_backtest_ep(
     let data_dir = st.data_dir.clone();
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let store = DataStore::open(&data_dir, &req.strategy.symbol)?;
-        let aux = AuxStores::open(&data_dir, &req.strategy);
+        let mut aux = AuxStores::open(&data_dir, &req.strategy);
+        // Cross-index Midcap spot adjustment (own pct/direction): drives the MAIN
+        // trade (earliest NIFTY-vs-Midcap breach wins), mirroring EOD.
+        if let Some(mc) = &req.midcap {
+            aux = aux.with_midcap_spot_adjust(&data_dir, &mc.symbol, mc.spot_adjust);
+        }
         let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
         let a = analyze(&res.rows);
-        let mut json = analysis_json(&a, &res.rows, res.skipped);
+        let mut json = analysis_json(&a, &res.rows, res.skipped, &res.skips);
         // Optional NIFTY+Midcap overlay.
         if let Some(mc) = &req.midcap {
             use iengine::{MidcapConfig, MidcapLeg, MidcapMode};
@@ -188,7 +193,12 @@ async fn export_xlsx_ep(
     let data_dir = st.data_dir.clone();
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         let store = DataStore::open(&data_dir, &req.strategy.symbol)?;
-        let aux = AuxStores::open(&data_dir, &req.strategy);
+        let mut aux = AuxStores::open(&data_dir, &req.strategy);
+        // Cross-index Midcap spot adjustment (own pct/direction): drives the MAIN
+        // trade (earliest NIFTY-vs-Midcap breach wins), mirroring EOD.
+        if let Some(mc) = &req.midcap {
+            aux = aux.with_midcap_spot_adjust(&data_dir, &mc.symbol, mc.spot_adjust);
+        }
         let res = run_backtest_aux(&store, &req.strategy, req.from, req.to, &aux)?;
         let a = analyze(&res.rows);
         // Include the Combined (Midcap) sheet when both NIFTY + Midcap are selected.
@@ -211,10 +221,11 @@ async fn export_xlsx_ep(
                     spot_adjust: mc.spot_adjust,
                 };
                 let ov = iengine::compute_overlay(&a, &res.rows, &mstore, &cfg);
-                return ireport::workbook_bytes_overlay(&req.strategy.symbol, &res.rows, &a, &ov);
+                let segs = req.strategy.filter.as_ref().map(|f| f.segments.clone()).unwrap_or_default();
+                return ireport::workbook_bytes_overlay(&req.strategy.symbol, &res.rows, &a, &ov, &segs, &res.skips);
             }
         }
-        ireport::workbook_bytes(&req.strategy.symbol, &res.rows, &a)
+        ireport::workbook_bytes(&req.strategy.symbol, &res.rows, &a, &res.skips)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -237,14 +248,21 @@ fn reason_label(r: iengine::ExitReason) -> &'static str {
         OverallSl => "OVERALL SL",
         OverallTarget => "OVERALL TGT",
         SpotAdjust => "SPOT ADJ",
+        MidcapSpotAdjust => "MIDCAP SPOT ADJ",
         CompleteStopLoss => "COMPLETE SL",
         CompleteTarget => "COMPLETE TGT",
         FilterEnd => "FILTER END",
+        RangeEnd => "RANGE END",
         Rollover => "ROLLOVER",
     }
 }
 
-fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: u32) -> Value {
+fn analysis_json(
+    a: &iengine::Analysis,
+    rows: &[iengine::TradeLegRow],
+    skipped: u32,
+    skips: &[iengine::SkipInfo],
+) -> Value {
     let s = &a.summary;
     // Per-segment leg detail (strike / type / B-S / prices), keyed by NAV node
     // = (trade_id, spot-adjust segment) so each segment maps to its own analytics.
@@ -266,6 +284,7 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
             "mae": row.mae_pct,
             "mfe": row.mfe_pct,
             "reason": reason_label(row.exit_reason),
+            "strike_shift": row.strike_shift,
         }));
     }
 
@@ -322,6 +341,11 @@ fn analysis_json(a: &iengine::Analysis, rows: &[iengine::TradeLegRow], skipped: 
             "negative_outlier": s.negative_outlier,
         },
         "skipped": skipped,
+        "skips": skips.iter().map(|k| json!({
+            "trade_id": k.trade_id,
+            "entry_date": k.entry_date.to_string(),
+            "reason": k.reason,
+        })).collect::<Vec<_>>(),
         "trades": trades,
     })
 }
@@ -351,7 +375,11 @@ async fn optimize_ep(
         let spec = req.spec;
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
             let store = DataStore::open(&data_dir, &spec.base.symbol)?;
-            let aux = AuxStores::open(&data_dir, &spec.base);
+            let mut aux = AuxStores::open(&data_dir, &spec.base);
+            // Cross-index Midcap spot adjustment (own pct/direction) on each combo.
+            if let Some(mc) = &spec.midcap {
+                aux = aux.with_midcap_spot_adjust(&data_dir, &mc.symbol, mc.spot_adjust);
+            }
             let results = ioptim::run(&store, &spec, &aux);
             let rows: Vec<Value> = results
                 .iter()
@@ -416,7 +444,11 @@ async fn optimize_zip_ep(
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         let spec = req.spec;
         let store = DataStore::open(&data_dir, &spec.base.symbol)?;
-        let aux = AuxStores::open(&data_dir, &spec.base);
+        let mut aux = AuxStores::open(&data_dir, &spec.base);
+        // Cross-index Midcap spot adjustment (own pct/direction) on each combo.
+        if let Some(mc) = &spec.midcap {
+            aux = aux.with_midcap_spot_adjust(&data_dir, &mc.symbol, mc.spot_adjust);
+        }
         let midcap_store = spec.midcap.as_ref().and_then(|m| DataStore::open(&data_dir, &m.symbol).ok());
         let tmp = std::env::temp_dir().join(format!("optim-{}-{}.zip", std::process::id(), uniq));
         ioptim::run_to_zip(&store, &spec, &tmp, &aux, midcap_store.as_ref())?;
@@ -548,6 +580,7 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
                 ul_cost: 0.0,
                 strike_gap: 0.0,
                 strike_buffer: None,
+                wait_trade: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -562,6 +595,14 @@ fn build_intraday_strategy(req: &IntradayReq) -> anyhow::Result<Strategy> {
         rollover_reentry: false,
         square_off: Default::default(),
         rollover_strike_mode: Default::default(),
+        // This legacy adapter forces same-day entry/exit (days_before_expiry=0);
+        // it predates the trade_type selector, so keep it Positional/defaults.
+        trade_type: Default::default(),
+        btst_restart_min: None,
+        risk_free_rate: None,
+        dividend_yield: None,
+        sync_weekly_roll: false,
+        monthly_expiry_shift: true,
         legs,
     })
 }
